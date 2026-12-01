@@ -1,3 +1,4 @@
+import { modelMethods } from '@/apiModels'
 import type { TranslationKey } from '@/i18n'
 import type { IconName } from '@/icons'
 import { agentTools, isAgent } from '@/playground/catalog'
@@ -98,7 +99,7 @@ export function chatModel(model: Model): boolean {
   const capabilities = model.capabilities ?? {}
   return (
     capabilities.chat_model === true &&
-    model.methods.includes('generateContent') &&
+    modelMethods(model).includes('generateContent') &&
     !capabilities.image_route &&
     !capabilities.transcription_output &&
     !isAgent(model)
@@ -195,7 +196,7 @@ export const capabilities: Capability[] = [
     ],
     matches: (model) =>
       model.capabilities?.transcription_output === true &&
-      model.methods.includes('generateContent'),
+      modelMethods(model).includes('generateContent'),
     protocols: [],
     languages: () => openAIOptions,
     code: (input) => transcriptionCode(input.language, input),
@@ -229,7 +230,7 @@ export const capabilities: Capability[] = [
     ],
     matches: (model) =>
       (model.capability_options?.video_output_resolutions?.length ?? 0) > 0 ||
-      model.methods.includes('predictLongRunning'),
+      modelMethods(model).includes('predictLongRunning'),
     protocols: [],
     languages: () => mediaCodeOptions,
     code: (input) => {
@@ -254,7 +255,7 @@ export const capabilities: Capability[] = [
       ['POST', '/v1beta/models/{model}:embedContent'],
       ['POST', '/v1beta/models/{model}:batchEmbedContents'],
     ],
-    matches: (model) => model.methods.includes('embedContent'),
+    matches: (model) => modelMethods(model).includes('embedContent'),
     protocols: [],
     languages: () => openAIOptions,
     code: (input) => embeddingCode(input.language, input),
@@ -266,7 +267,7 @@ export const capabilities: Capability[] = [
     notice: 'models.decisionHiddenHelp',
     icon: 'decision',
     endpoints: [['POST', '/v1beta/decisions']],
-    matches: (model) => model.methods.includes('createDecision'),
+    matches: (model) => modelMethods(model).includes('createDecision'),
     protocols: [],
     languages: () => googleOptions,
     code: (input) => decisionCode(input.language, input),
@@ -281,7 +282,7 @@ export const capabilities: Capability[] = [
       ['GET', '/v1/robotics/stream'],
     ],
     matches: (model) =>
-      model.methods.includes('bidiGenerateContent') &&
+      modelMethods(model).includes('bidiGenerateContent') &&
       !model.capabilities?.speech_translation &&
       !model.capabilities?.transcription_output,
     protocols: [],

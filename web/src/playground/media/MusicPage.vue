@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { modelMethods } from '@/apiModels'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { useMediaQuery } from '../media-query'
@@ -135,7 +136,7 @@ watch(toggle, (element, previous) => {
   if (element) toggleResize.observe(element)
 })
 // realtime 表示所选模型只支持实时音乐会话
-const realtime = computed(() => currentModel.value?.methods.includes('bidiGenerateMusic') ?? false)
+const realtime = computed(() => modelMethods(currentModel.value).includes('bidiGenerateMusic'))
 const realtimeMusic = useRealtimeMusic()
 const canRun = computed(() => currentModel.value !== undefined && state.prompt.trim() !== '')
 const fileName = computed(() => {

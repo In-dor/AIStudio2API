@@ -1304,7 +1304,7 @@ func mergeModels(base []Model, additions []Model) []Model {
 	result := make([]Model, 0, len(merged))
 	for _, id := range upstreamModelOrder(base, additions) {
 		model := merged[id]
-		model.Methods = unionOrdered(nil, model.Methods)
+		model.Methods = nonNilStrings(unionOrdered(nil, model.Methods))
 		result = append(result, model)
 	}
 	return result

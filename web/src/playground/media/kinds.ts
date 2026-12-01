@@ -1,3 +1,4 @@
+import { modelMethods } from '@/apiModels'
 import type { Model } from '@/types'
 import { Capability, hasCategory, hasCode } from '../catalog'
 
@@ -25,6 +26,6 @@ export function pageKindOf(model: Model | undefined): PageKind {
   if (hasCode(model, Capability.VideoRoute)) return 'video'
   if (hasCode(model, Capability.SpeechRoute)) return 'speech'
   if (hasCode(model, Capability.MusicRoute) && hasCategory(model, 16)) return 'music'
-  if (model.methods.includes('bidiGenerateMusic')) return 'music'
+  if (modelMethods(model).includes('bidiGenerateMusic')) return 'music'
   return 'chat'
 }

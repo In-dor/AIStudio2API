@@ -542,6 +542,16 @@ type Model struct {
 	Hidden bool `json:"hidden,omitempty"`
 }
 
+// MarshalJSON 确保 Methods 始终序列化为 JSON 数组而非 null，避免上游未返回方法列表的模型（如 genie-4）导致前端与客户端崩溃
+func (m Model) MarshalJSON() ([]byte, error) {
+	type modelJSON Model
+	encoded := modelJSON(m)
+	if encoded.Methods == nil {
+		encoded.Methods = []string{}
+	}
+	return json.Marshal(encoded)
+}
+
 // ThinkingBudget 是 ListModels field 72 的思考预算配置
 type ThinkingBudget struct {
 	Default    *int64 `json:"default,omitempty"`

@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { parseAccountBindings } from '@/accountBindings'
 import { api } from '@/api'
-import { apiVisible, buildChatModel, hiddenModels } from '@/apiModels'
+import { apiVisible, buildChatModel, hiddenModels, modelMethods } from '@/apiModels'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import { capabilityNames, outputLimit, priceLines, tokenLimit } from '@/playground/catalog'
 import type { Account, Model, ServiceConfig, UpstreamChannel } from '@/types'
@@ -137,7 +137,7 @@ async function saveConfig(changes: Partial<ServiceConfig>, savedNotice: string):
 
 const methods = computed(() =>
   keepSelected(
-    [...new Set(props.models.flatMap((model) => model.methods))].sort((left, right) =>
+    [...new Set(props.models.flatMap((model) => modelMethods(model)))].sort((left, right) =>
       left.localeCompare(right),
     ),
     selectedMethod.value,
@@ -148,14 +148,15 @@ const methods = computed(() =>
 const filteredModels = computed(() => {
   const term = query.value.trim().toLowerCase()
   return props.models.filter((model) => {
+    const supportedMethods = modelMethods(model)
     const capabilities = capabilityNames(model, t)
     const matchesQuery =
       term === '' ||
-      [model.id, model.name, model.description ?? '', ...model.methods, ...capabilities].some(
+      [model.id, model.name, model.description ?? '', ...supportedMethods, ...capabilities].some(
         (value) => value.toLowerCase().includes(term),
       )
     const matchesMethod =
-      selectedMethod.value === '' || model.methods.includes(selectedMethod.value)
+      selectedMethod.value === '' || supportedMethods.includes(selectedMethod.value)
     const matchesVisibility =
       visibility.value === '' || apiVisible(model, props.config) === (visibility.value === 'shown')
     return matchesQuery && matchesMethod && matchesVisibility
@@ -164,7 +165,7 @@ const filteredModels = computed(() => {
 
 // hiddenHelp 返回在 AI Studio 官网中隐藏的模型的说明，其他模型为 null
 function hiddenHelp(model: Model): TranslationKey | null {
-  if (model.methods.includes('createDecision')) return 'models.decisionHiddenHelp'
+  if (modelMethods(model).includes('createDecision')) return 'models.decisionHiddenHelp'
   return model.hidden ? 'models.hiddenHelp' : null
 }
 
@@ -506,7 +507,11 @@ function modelSummary(model: Model): string {
             t('models.channels')
           }}</span>
           <div
-            v-if="config && channelChoices.length > 2 && detail.methods.includes('generateContent')"
+            v-if="
+              config &&
+              channelChoices.length > 2 &&
+              modelMethods(detail).includes('generateContent')
+            "
             role="group"
             aria-labelledby="model-channel-label"
             class="flex flex-wrap gap-2"
@@ -552,12 +557,13 @@ function modelSummary(model: Model): string {
           <span class="mb-2 block text-xs text-gray-500">{{ t('models.methods') }}</span>
           <div class="flex flex-wrap gap-2">
             <span
-              v-for="method in detail.methods"
+              v-for="method in modelMethods(detail)"
               :key="method"
               class="rounded border border-blue-900/50 bg-blue-900/20 px-2 py-1 font-mono text-xs text-blue-300"
             >
               {{ method }}
             </span>
+            <span v-if="modelMethods(detail).length === 0" class="text-gray-600">—</span>
           </div>
         </div>
         <div>

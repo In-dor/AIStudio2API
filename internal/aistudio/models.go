@@ -386,7 +386,7 @@ func decodeModelRow(raw json.RawMessage, rowIndex int) (modelEntry, error) {
 		Description:       description,
 		Version:           version,
 		Stage:             modelStageName(stageCode),
-		Methods:           append([]string(nil), methods...),
+		Methods:           nonNilStrings(methods),
 		InputTokenLimit:   inputLimit,
 		OutputTokenLimit:  outputLimit,
 		Capabilities:      capabilities,
@@ -1024,11 +1024,18 @@ func appendOption(options map[string][]string, key string, values []string) {
 	}
 }
 
+func nonNilStrings(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), values...)
+}
+
 func cloneModels(models []Model) []Model {
 	result := make([]Model, len(models))
 	for index, model := range models {
 		result[index] = model
-		result[index].Methods = append([]string(nil), model.Methods...)
+		result[index].Methods = nonNilStrings(model.Methods)
 		result[index].AccessModes = append([]int64(nil), model.AccessModes...)
 		result[index].ThinkingLevels = append([]string(nil), model.ThinkingLevels...)
 		result[index].ToolCompatibility = append([][2]string(nil), model.ToolCompatibility...)

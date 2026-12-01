@@ -506,6 +506,9 @@ func (s *server) handleAdminModels(w http.ResponseWriter, r *http.Request) {
 		writeAdminUpstreamError(w, err)
 		return
 	}
+	if models == nil {
+		models = []aistudio.Model{}
+	}
 	writeJSON(w, http.StatusOK, map[string][]aistudio.Model{"models": models})
 }
 

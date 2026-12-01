@@ -1155,7 +1155,7 @@ func ParseBuildModels(raw []byte) ([]Model, string, error) {
 		}
 		models = append(models, Model{
 			ID: id, Name: listed.DisplayName, Description: listed.Description, Version: listed.Version, Stage: listed.ModelStage,
-			Methods:         append([]string(nil), listed.SupportedGenerationMethods...),
+			Methods:         nonNilStrings(listed.SupportedGenerationMethods),
 			InputTokenLimit: listed.InputTokenLimit, OutputTokenLimit: listed.OutputTokenLimit,
 			Temperature: listed.Temperature, MaxTemperature: listed.MaxTemperature, TopP: listed.TopP, TopK: listed.TopK,
 			Capabilities: capabilities,

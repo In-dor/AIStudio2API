@@ -118,10 +118,14 @@ var assistantImagePattern = regexp.MustCompile(`!\[[^\]]*\]\((data:image/[A-Za-z
 
 // openAIModelObject 投影列表与单模型共用的公开字段
 func openAIModelObject(model aistudio.Model) map[string]any {
+	methods := model.Methods
+	if methods == nil {
+		methods = []string{}
+	}
 	item := map[string]any{
 		"id": model.ID, "object": "model", "created": 0, "owned_by": "google",
 		"name": model.Name, "description": model.Description,
-		"supported_generation_methods": model.Methods,
+		"supported_generation_methods": methods,
 		"input_token_limit":            model.InputTokenLimit, "output_token_limit": model.OutputTokenLimit,
 	}
 	if len(model.Capabilities) > 0 {

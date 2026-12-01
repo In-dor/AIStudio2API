@@ -1031,6 +1031,7 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 	defer p.mu.Unlock()
 	catalog := make([]Model, len(models))
 	for index, model := range models {
+		model.Methods = nonNilStrings(model.Methods)
 		model.Channels = p.modelChannelsLocked(model, false)
 		catalog[index] = model
 	}
@@ -1043,6 +1044,7 @@ func (p *AccountPool) PublicModels(models []Model) []Model {
 	defer p.mu.Unlock()
 	public := make([]Model, 0, len(models))
 	for _, model := range models {
+		model.Methods = nonNilStrings(model.Methods)
 		model.Channels = p.modelChannelsLocked(model, false)
 		if len(model.Channels) == 0 && len(p.modelChannelsLocked(model, true)) == 0 {
 			continue

@@ -1,3 +1,4 @@
+import { modelMethods } from '@/apiModels'
 import type { TranslationKey } from '@/i18n'
 import type { Model, ModelPrice, ThinkingLevel } from '@/types'
 
@@ -210,7 +211,7 @@ export function modelMatches(model: Model, id: string | undefined): boolean {
 export function isChatModel(model: Model): boolean {
   const capabilities = model.capabilities ?? {}
   return (
-    model.methods.includes('generateContent') &&
+    modelMethods(model).includes('generateContent') &&
     capabilities.speech_route !== true &&
     capabilities.music_route !== true &&
     capabilities.video_route !== true &&

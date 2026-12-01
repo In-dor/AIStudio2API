@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { normalizeModels } from '@/apiModels'
 import { keepPage } from '@/desktop'
 import type {
   Account,
@@ -138,7 +139,7 @@ export const api = {
   accounts: async () => (await requestJSON<AccountsResponse>('/api/accounts')).accounts,
   accountExits: async () =>
     (await requestJSON<{ exits: AccountExit[] }>('/api/accounts/exits')).exits,
-  models: async () => (await requestJSON<ModelsResponse>('/api/models')).models,
+  models: async () => normalizeModels((await requestJSON<ModelsResponse>('/api/models')).models),
   cooldowns: async () => (await requestJSON<CooldownsResponse>('/api/cooldowns')).cooldowns,
   requests: async () => (await requestJSON<RequestsResponse>('/api/requests')).requests,
   config: () => requestJSON<ServiceConfig>('/api/config'),
