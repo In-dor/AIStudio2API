@@ -15,14 +15,10 @@ import (
 	"time"
 )
 
-// TestStickyRoutingForInlineMedia 测试内联附件提取、带内联缓存命中加权的调度排序及端到端粘性路由
+// TestStickyRoutingForInlineMedia 测试内联附件提取、InlineMediaAccounts 按字节/命中数排序、分层 PreferIdlePage 调度及过期过滤
 func TestStickyRoutingForInlineMedia(t *testing.T) {
 	img1Data := []byte("image-data-1")
-	img2Data := []byte("image-data-2")
-	h1 := sha256.Sum256(img1Data)
-	h2 := sha256.Sum256(img2Data)
-	_ = h1
-	_ = h2
+	img2Data := []byte("image-data-2-much-longer-payload")
 
 	contents := []Content{
 		{
@@ -54,18 +50,18 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 		t.Errorf("unexpected key[1]: %+v", keys[1])
 	}
 
-	// 测试调度池粘性排序与端到端获取
+	// 测试调度池按命中字节数降序排序与分层 PreferIdlePage 路由
 	now := time.Now().UTC()
 	model := Model{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}
 	acc1 := &Account{ID: "acc-1", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)}}
 	acc2 := &Account{ID: "acc-2", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)}}
 	acc3 := &Account{ID: "acc-3", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)}}
 
-	// acc2 缓存了 img1 (1 命中)
+	// acc2 缓存了 img1 (较短)
 	acc2.runtime.Resources["drive-img-1"] = ResourceBinding{
 		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now,
 	}
-	// acc3 缓存了 img1 和 img2 (2 命中)
+	// acc3 缓存了 img1 和 img2 (总字节数最高，命中数也最高)
 	acc3.runtime.Resources["drive-img-1-b"] = ResourceBinding{
 		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now,
 	}
@@ -73,45 +69,20 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 		Kind: "inline-media", MIME: keys[1].MIME, SHA256: keys[1].SHA256, DisplayName: keys[1].Name, UsedAt: now,
 	}
 
-	pool := NewAccountPool([]*Account{acc1, acc2, acc3}, 1)
+	// 单账户并发设为 2，便于验证账号忙（active==1 无空闲页）时的分层 PreferIdlePage 行为
+	pool := NewAccountPool([]*Account{acc1, acc2, acc3}, 2)
 	pool.SetRoutingStrategy("round-robin")
 
-	selection := AccountSelection{
-		ModelID:         "gemini-2.5-flash",
-		Method:          "generateContent",
-		InlineMediaKeys: keys,
+	// 1. 验证 InlineMediaAccounts 按总命中字节降序排列及 allowed 过滤
+	preferred := pool.InlineMediaAccounts(contents, nil)
+	if len(preferred) != 2 || preferred[0] != "acc-3" || preferred[1] != "acc-2" {
+		t.Fatalf("InlineMediaAccounts(all) = %v, want [acc-3 acc-2]", preferred)
+	}
+	filtered := pool.InlineMediaAccounts(contents, []string{"acc-1", "acc-2"})
+	if len(filtered) != 1 || filtered[0] != "acc-2" {
+		t.Fatalf("InlineMediaAccounts(allowed=[acc-1 acc-2]) = %v, want [acc-2]", filtered)
 	}
 
-	// 1. 验证 selectionIndicesLocked
-	indices, err := pool.selectionIndicesLocked(selection)
-	if err != nil {
-		t.Fatalf("selectionIndicesLocked failed: %v", err)
-	}
-
-	// acc3 (2 命中) 应排在最前，acc2 (1 命中) 其次，acc1 (0 命中) 最后
-	if len(indices) != 3 {
-		t.Fatalf("expected 3 indices, got %d", len(indices))
-	}
-	if pool.accounts[indices[0]].ID != "acc-3" {
-		t.Errorf("expected acc-3 first, got %s", pool.accounts[indices[0]].ID)
-	}
-	if pool.accounts[indices[1]].ID != "acc-2" {
-		t.Errorf("expected acc-2 second, got %s", pool.accounts[indices[1]].ID)
-	}
-	if pool.accounts[indices[2]].ID != "acc-1" {
-		t.Errorf("expected acc-1 third, got %s", pool.accounts[indices[2]].ID)
-	}
-
-	// 2. 验证 channelCandidatesLocked: 即使 acc-3 刚刚被使用过（LRU 本应排最后），acc3 仍因内联命中数最高排在候选首位
-	pool.lastUsed["gemini-2.5-flash"] = map[channelUseKey]time.Time{
-		{accountID: "acc-3", channel: ChannelPlayground}: time.Now().UTC(),
-	}
-	candidates := pool.channelCandidatesLocked(indices, selection)
-	if len(candidates) != 3 || pool.accounts[candidates[0].index].ID != "acc-3" {
-		t.Fatalf("expected channelCandidatesLocked to have acc-3 first even when acc-3 was just used, got %s", pool.accounts[candidates[0].index].ID)
-	}
-
-	// 3. 端到端验证 pool.AcquireFor: 连续多次真实请求必须 100% 粘在命中数最高的 acc-3 上，不发生轮询漂移
 	ctx := context.Background()
 	acquireAccount := func(sel AccountSelection) string {
 		lease, err := pool.AcquireFor(ctx, sel)
@@ -125,96 +96,84 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 		return accountID
 	}
 
-	for i := 0; i < 6; i++ {
-		picked := acquireAccount(selection)
-		if picked != "acc-3" {
-			t.Fatalf("request %d: expected sticky account acc-3, got %s", i, picked)
-		}
+	// 2. 验证空载时（<= 15 MiB PreferIdlePage=true）命中缓存账户 acc-3，即使 acc-3 刚刚被使用过
+	smallSelection := AccountSelection{
+		ModelID:             "gemini-2.5-flash",
+		Method:              "generateContent",
+		PreferredAccountIDs: preferred,
+		PreferIdlePage:      true,
 	}
-
-	// 4. 中间穿插其它不带附件的请求改变 lastUsed，验证带附件的请求依然 100% 粘在 acc-3 上
 	normalSelection := AccountSelection{
 		ModelID: "gemini-2.5-flash",
 		Method:  "generateContent",
 	}
-	for i := 0; i < 6; i++ {
-		normalPicked := acquireAccount(normalSelection)
-		stickyPicked := acquireAccount(selection)
-		if stickyPicked != "acc-3" {
-			t.Fatalf("interspersed request %d: expected sticky acc-3, got %s (normal request picked %s)", i, stickyPicked, normalPicked)
-		}
-	}
-
-	// 5. 测试平局场景（两个账号拥有相同数量的缓存，如各命中 1 个附件）
-	delete(acc3.runtime.Resources, "drive-img-2-b")
-	// 此时 acc2 缓存了 img1 (1 命中)，acc3 缓存了 img1 (1 命中)，acc1 (0 命中)
-	// 验证 selectionIndicesLocked 在命中数平局时按确定性账号 ID 字典序排列 (acc-2 < acc-3)
-	tiedIndices, err := pool.selectionIndicesLocked(selection)
-	if err != nil {
-		t.Fatalf("selectionIndicesLocked for tied cache failed: %v", err)
-	}
-	if pool.accounts[tiedIndices[0]].ID != "acc-2" || pool.accounts[tiedIndices[1]].ID != "acc-3" {
-		t.Fatalf("expected [acc-2, acc-3] for tied cache hits, got [%s, %s]", pool.accounts[tiedIndices[0]].ID, pool.accounts[tiedIndices[1]].ID)
-	}
-
-	// 连续真实请求并在中间穿插普通请求，验证始终固定选择确定性的 acc-2，不会在 acc-2 与 acc-3 之间来回跳动
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 4; i++ {
 		_ = acquireAccount(normalSelection)
-		tiedPicked := acquireAccount(selection)
-		if tiedPicked != "acc-2" {
-			t.Fatalf("tied request %d: expected deterministic acc-2, got %s", i, tiedPicked)
+		if picked := acquireAccount(smallSelection); picked != "acc-3" {
+			t.Fatalf("idle small request %d: expected acc-3, got %s", i, picked)
 		}
 	}
 
-	// 6. 验证未命中的新附件请求依然正常按 round-robin 轮询
-	newKeys := []InlineMediaKey{
-		{MIME: "image/png", SHA256: "new-unseen-sha256", Name: "new.png"},
+	// 3. 分层验证：让 acc-3 占用 1 个槽位（无空闲页），acc-1 与 acc-2 空闲
+	busyLease3, err := pool.AcquireFor(ctx, AccountSelection{ModelID: "gemini-2.5-flash", Method: "generateContent", AccountID: "acc-3"})
+	if err != nil {
+		t.Fatalf("AcquireFor(acc-3) failed: %v", err)
 	}
-	newSelection := AccountSelection{
-		ModelID:         "gemini-2.5-flash",
-		Method:          "generateContent",
-		InlineMediaKeys: newKeys,
+	defer func() { _ = busyLease3.Release() }()
+
+	// 3a. <= 15 MiB (PreferIdlePage=true)：acc-3 无空闲页时退让给下一个空闲缓存号 acc-2；若 acc-2 也忙则退让给无缓存空闲号 acc-1
+	if !pool.HasPreferredIdlePage(smallSelection, []string{"acc-1", "acc-2", "acc-3"}) {
+		t.Fatalf("expected HasPreferredIdlePage true while acc-2 is idle")
 	}
-	var roundRobinPicks []string
-	for i := 0; i < 6; i++ {
-		roundRobinPicks = append(roundRobinPicks, acquireAccount(newSelection))
+	if picked := acquireAccount(smallSelection); picked != "acc-2" {
+		t.Fatalf("small media with acc-3 busy should yield to idle cached acc-2, got %s", picked)
 	}
-	for i := 0; i < len(roundRobinPicks)-1; i++ {
-		if roundRobinPicks[i] == roundRobinPicks[i+1] {
-			t.Fatalf("new keys should round-robin, but got consecutive %s at %d and %d: %v", roundRobinPicks[i], i, i+1, roundRobinPicks)
-		}
+	busyLease2, err := pool.AcquireFor(ctx, AccountSelection{ModelID: "gemini-2.5-flash", Method: "generateContent", AccountID: "acc-2"})
+	if err != nil {
+		t.Fatalf("AcquireFor(acc-2) failed: %v", err)
 	}
-	seen := make(map[string]bool)
-	for _, p := range roundRobinPicks {
-		seen[p] = true
+	defer func() { _ = busyLease2.Release() }()
+
+	if pool.HasPreferredIdlePage(smallSelection, []string{"acc-1", "acc-2", "acc-3"}) {
+		t.Fatalf("expected HasPreferredIdlePage false when both acc-3 and acc-2 are busy")
 	}
-	if len(seen) != 3 {
-		t.Fatalf("expected all 3 accounts to be visited in round-robin for new keys, got %v", roundRobinPicks)
+	if picked := acquireAccount(smallSelection); picked != "acc-1" {
+		t.Fatalf("small media (<=15MiB) with all cached accounts busy should yield to idle acc-1, got %s", picked)
 	}
 
-	// 7. 测试 HasInlineMediaHit 与过期时间: 超过 inlineMediaIdle 的缓存不应算作命中
-	if !pool.HasInlineMediaHit([]string{"acc-1", "acc-2"}, keys) {
-		t.Errorf("expected HasInlineMediaHit true when acc-2 has active cache")
+	// 3b. > 15 MiB / 视频 (PreferIdlePage=false)：即便 acc-3 已占用 1 个槽位且 acc-1 空闲，仍强粘性命中 acc-3 防重传大文件
+	largeSelection := AccountSelection{
+		ModelID:             "gemini-2.5-flash",
+		Method:              "generateContent",
+		PreferredAccountIDs: preferred,
+		PreferIdlePage:      false,
 	}
-	if pool.HasInlineMediaHit([]string{"acc-1"}, keys) {
-		t.Errorf("expected HasInlineMediaHit false for acc-1 without cache")
+	for i := 0; i < 4; i++ {
+		if picked := acquireAccount(largeSelection); picked != "acc-3" {
+			t.Fatalf("large media (>15MiB) request %d: expected strong sticky acc-3 even when busy, got %s", i, picked)
+		}
 	}
-	if pool.HasInlineMediaHit(nil, keys) || pool.HasInlineMediaHit([]string{"acc-2"}, nil) {
-		t.Errorf("expected HasInlineMediaHit false for empty accounts or empty keys")
+
+	// 4. 验证按字节数优先于附件数：acc-2 仅命中 img2 (32B)，acc-3 仅命中 img1 (12B) 时，acc-2 排在 acc-3 前面
+	delete(acc2.runtime.Resources, "drive-img-1")
+	acc2.runtime.Resources["drive-img-2-only"] = ResourceBinding{
+		Kind: "inline-media", MIME: keys[1].MIME, SHA256: keys[1].SHA256, DisplayName: keys[1].Name, UsedAt: now,
 	}
-	acc2.runtime.Resources["drive-img-1"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now.Add(-2 * time.Hour),
+	delete(acc3.runtime.Resources, "drive-img-2-b")
+	byBytes := pool.InlineMediaAccounts(contents, nil)
+	if len(byBytes) != 2 || byBytes[0] != "acc-2" || byBytes[1] != "acc-3" {
+		t.Fatalf("InlineMediaAccounts(by bytes) = %v, want [acc-2 acc-3]", byBytes)
+	}
+
+	// 5. 验证过期缓存不参与 InlineMediaAccounts
+	acc2.runtime.Resources["drive-img-2-only"] = ResourceBinding{
+		Kind: "inline-media", MIME: keys[1].MIME, SHA256: keys[1].SHA256, DisplayName: keys[1].Name, UsedAt: now.Add(-2 * time.Hour),
 	}
 	acc3.runtime.Resources["drive-img-1-b"] = ResourceBinding{
 		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now.Add(-2 * time.Hour),
 	}
-	hitsAcc2 := pool.inlineMediaHitsLocked(acc2, keys, now)
-	hitsAcc3 := pool.inlineMediaHitsLocked(acc3, keys, now)
-	if hitsAcc2 != 0 || hitsAcc3 != 0 {
-		t.Errorf("expected 0 hits for expired items, got acc2=%d acc3=%d", hitsAcc2, hitsAcc3)
-	}
-	if pool.HasInlineMediaHit([]string{"acc-1", "acc-2", "acc-3"}, keys) {
-		t.Errorf("expected HasInlineMediaHit false when all caches are expired")
+	if expiredPref := pool.InlineMediaAccounts(contents, nil); len(expiredPref) != 0 {
+		t.Fatalf("expected no preferred accounts after expiry, got %v", expiredPref)
 	}
 }
 
@@ -417,7 +376,7 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 
 	// 5. 测试 driveNoAuth TTL 过期后自动重新探测
 	client.driveCacheMu.Lock()
-	client.driveNoAuth["no-auth-user"] = time.Now().Add(-time.Second)
+	client.driveNoAuth["no-auth-user"] = cachedDriveNoAuth{until: time.Now().Add(-time.Second)}
 	client.driveCacheMu.Unlock()
 	if client.isDriveAuthMissing("no-auth-user") {
 		t.Errorf("expected isDriveAuthMissing to be false after TTL expiry")
@@ -993,7 +952,7 @@ func TestProofDigestWithPromptHashAndProofAt(t *testing.T) {
 	}
 }
 
-// TestInlineMediaHitAndAccountFilterStatesAndExpiry 验证 HasInlineMediaHit 与 InlineMediaAccount 跳过停用/受限/需重登账户及过期绑定
+// TestInlineMediaHitAndAccountFilterStatesAndExpiry 验证 InlineMediaAccounts 跳过停用/受限/需重登账户及过期绑定
 func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
 	now := time.Now().UTC()
 	blob1 := NewBlob("image/png", []byte("filter-state-image-1"))
@@ -1073,28 +1032,24 @@ func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
 	}
 
 	ineligibleOnly := NewAccountPool([]*Account{disabledAcc, restrictedAcc, authRequiredAcc, expiredAcc}, 2)
-	if got := ineligibleOnly.InlineMediaAccount(contents); got != "" {
-		t.Fatalf("InlineMediaAccount(ineligible/expired) = %q, want empty", got)
-	}
-	if ineligibleOnly.HasInlineMediaHit([]string{disabledAcc.ID, restrictedAcc.ID, authRequiredAcc.ID, expiredAcc.ID}, keys) {
-		t.Fatal("HasInlineMediaHit returned true for disabled/restricted/auth_required/expired accounts, want false")
+	if got := ineligibleOnly.InlineMediaAccounts(contents, nil); len(got) != 0 {
+		t.Fatalf("InlineMediaAccounts(ineligible/expired) = %v, want empty", got)
 	}
 
 	mixed := NewAccountPool([]*Account{disabledAcc, restrictedAcc, authRequiredAcc, expiredAcc, readyFreshAcc}, 2)
-	if got := mixed.InlineMediaAccount(contents); got != readyFreshAcc.ID {
-		t.Fatalf("InlineMediaAccount(mixed) = %q, want %q", got, readyFreshAcc.ID)
+	if got := mixed.InlineMediaAccounts(contents, nil); len(got) != 1 || got[0] != readyFreshAcc.ID {
+		t.Fatalf("InlineMediaAccounts(mixed) = %v, want [%s]", got, readyFreshAcc.ID)
 	}
-	if !mixed.HasInlineMediaHit([]string{disabledAcc.ID, readyFreshAcc.ID}, keys) {
-		t.Fatal("HasInlineMediaHit returned false when a ready account has a fresh hit, want true")
+	if got := mixed.InlineMediaAccounts(contents, []string{disabledAcc.ID}); len(got) != 0 {
+		t.Fatalf("InlineMediaAccounts(allowed=[disabled]) = %v, want empty", got)
 	}
 }
 
-// TestAppFolderDriveNoAuthNegativeCache 验证 Client.appFolder 命中 driveNoAuth 负缓存短路，过期或失效后重新请求并清除负缓存
+// TestAppFolderDriveNoAuthNegativeCache 验证 Client.appFolder 与 fetchDriveTokenFor/fetchAppFolderFor 命中 driveNoAuth 负缓存短路，按 (account, authGen) 隔离，过期后重新请求并清除负缓存
 func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 	ctx := context.Background()
 	var calls int
-	var deny bool
-	deny = true
+	deny := true
 
 	transport := &testRPCTransport{
 		handler: func(req RPCRequest) (*RPCResponse, error) {
@@ -1106,6 +1061,13 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 					Code:       16,
 					Message:    "OAuth error: unauthorized_client.",
 				}
+			}
+			if req.Method == "GenerateAccessToken" {
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`["token-123"]`)),
+				}, nil
 			}
 			return &RPCResponse{
 				StatusCode: http.StatusOK,
@@ -1151,10 +1113,38 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 		t.Fatalf("appFolder should short-circuit on token driveNoAuth, calls = %d, want %d", calls, callsAfterToken)
 	}
 
-	// 4. 负缓存过期后重新请求成功，写入 appFolders 并删除 driveNoAuth
+	// 4. 验证 fetchDriveTokenFor / fetchAppFolderFor 按 (account, authGen) 隔离并命中负缓存
+	accScoped := &Account{ID: "acc-scoped-noauth"}
+	callsBeforeScoped := calls
+	if _, err := client.fetchDriveTokenFor(ctx, accScoped.ID, accScoped, 1); !driveAuthorizationMissing(err) {
+		t.Fatalf("fetchDriveTokenFor(gen=1) err = %v, want driveAuthorizationMissing", err)
+	}
+	if calls != callsBeforeScoped+1 {
+		t.Fatalf("RPC calls after fetchDriveTokenFor(gen=1) = %d, want %d", calls, callsBeforeScoped+1)
+	}
+	// 同代次再次调用 fetchDriveTokenFor 与 fetchAppFolderFor 均命中负缓存不发 RPC
+	if _, err := client.fetchDriveTokenFor(ctx, accScoped.ID, accScoped, 1); !driveAuthorizationMissing(err) {
+		t.Fatalf("cached fetchDriveTokenFor(gen=1) err = %v, want driveAuthorizationMissing", err)
+	}
+	if _, err := client.fetchAppFolderFor(ctx, accScoped.ID, accScoped, 1, nil); !driveAuthorizationMissing(err) {
+		t.Fatalf("cached fetchAppFolderFor(gen=1) err = %v, want driveAuthorizationMissing", err)
+	}
+	if calls != callsBeforeScoped+1 {
+		t.Fatalf("scoped negative cache missed, calls = %d, want %d", calls, callsBeforeScoped+1)
+	}
+	// 新认证代次 authGen=2 绕过旧负缓存重新探测并成功清除负缓存
 	deny = false
+	tok, err := client.fetchDriveTokenFor(ctx, accScoped.ID, accScoped, 2)
+	if err != nil || tok != "token-123" {
+		t.Fatalf("fetchDriveTokenFor(gen=2) = (%q, %v), want (token-123, nil)", tok, err)
+	}
+	if client.isDriveAuthMissingFor(accScoped.ID, accScoped, 2) {
+		t.Fatal("expected driveNoAuth cleared after gen=2 success")
+	}
+
+	// 5. 负缓存过期后重新请求成功，写入 appFolders 并删除 driveNoAuth
 	client.driveCacheMu.Lock()
-	client.driveNoAuth[accID] = time.Now().Add(-time.Second)
+	client.driveNoAuth[accID] = cachedDriveNoAuth{until: time.Now().Add(-time.Second)}
 	client.driveCacheMu.Unlock()
 
 	folder, err := client.appFolder(ctx, accID)
@@ -1168,9 +1158,198 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 		t.Fatal("expected driveNoAuth cleared after successful appFolder")
 	}
 	callsAfterSuccess := calls
-	// 5. 再次调用命中 appFolders 正缓存，不发 RPC
+	// 6. 再次调用命中 appFolders 正缓存，不发 RPC
 	folder, err = client.appFolder(ctx, accID)
 	if err != nil || folder != "folder-123" || calls != callsAfterSuccess {
 		t.Fatalf("cached positive appFolder: folder=%q err=%v calls=%d want %d", folder, err, calls, callsAfterSuccess)
+	}
+}
+
+type blockingDriveRPCTransport struct {
+	*testRPCTransport
+	mu               sync.Mutex
+	uploadCalls      int
+	deletedIDs       []string
+	hadLeaseOnUpload bool
+	hadFlightOnUp    bool
+	uploadStarted    chan struct{}
+	releaseUpload    chan struct{}
+}
+
+func (b *blockingDriveRPCTransport) UploadDrive(ctx context.Context, _ string, _ string, req UploadRequest) (FileRef, error) {
+	_, hasLease := AccountLeaseFromContext(ctx)
+	_, hasFlight := flightAccountFromContext(ctx)
+	b.mu.Lock()
+	b.uploadCalls++
+	idx := b.uploadCalls
+	b.hadLeaseOnUpload = b.hadLeaseOnUpload || hasLease
+	b.hadFlightOnUp = b.hadFlightOnUp || hasFlight
+	started := b.uploadStarted
+	release := b.releaseUpload
+	b.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return FileRef{}, ctx.Err()
+		}
+	}
+	return FileRef{ID: fmt.Sprintf("prewarm-file-%d", idx), Name: req.Name, MIME: req.MIME}, nil
+}
+
+func (b *blockingDriveRPCTransport) DownloadDrive(_ context.Context, _, _, _ string) (MediaStream, error) {
+	return MediaStream{}, fmt.Errorf("not implemented")
+}
+
+func (b *blockingDriveRPCTransport) DeleteDrive(_ context.Context, _, _, fileID string) error {
+	b.mu.Lock()
+	b.deletedIDs = append(b.deletedIDs, fileID)
+	b.mu.Unlock()
+	return nil
+}
+
+// TestPrewarmInlineMediaDetachedAndDeduplicated 验证后台 prewarmInlineMediaAsync 脱离已释放租约与已取消请求继续运行，并与后续并发请求经 doInlineUpload 共享去重且绑定结果可被后续请求直接复用
+func TestPrewarmInlineMediaDetachedAndDeduplicated(t *testing.T) {
+	ctx := context.Background()
+	base := &testRPCTransport{
+		handler: func(req RPCRequest) (*RPCResponse, error) {
+			switch req.Method {
+			case "GenerateAccessToken":
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`["prewarm-token"]`)),
+				}, nil
+			case "GetAppFolder":
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`["prewarm-folder"]`)),
+				}, nil
+			}
+			return &RPCResponse{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
+			}, nil
+		},
+	}
+	transport := &blockingDriveRPCTransport{
+		testRPCTransport: base,
+		uploadStarted:    make(chan struct{}, 2),
+		releaseUpload:    make(chan struct{}),
+	}
+	acc := &Account{
+		ID:      "acc-prewarm-dedup",
+		Config:  AccountConfig{Enabled: true},
+		State:   AccountReady,
+		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+	}
+	pool := NewAccountPool([]*Account{acc}, 2)
+	client := NewClient(ClientOptions{Transport: transport})
+	service := NewPooledService(pool, client)
+
+	pdfContents := []Content{
+		{
+			Role: RoleUser,
+			Parts: []Part{
+				{InlineData: NewBlob("application/pdf", []byte("%PDF-1.4 shared-prewarm-payload")), DisplayName: "shared.pdf"},
+			},
+		},
+	}
+
+	// 请求 1 (keepImages=false, <=15MiB): 走 Case 2 快速内联直传并启动脱离租约的后台预热
+	req1Ctx, cancelReq1 := context.WithCancel(ctx)
+	lease1, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+	if err != nil {
+		t.Fatalf("AcquireFor(req1) failed: %v", err)
+	}
+	rewritten1, copies1, err := service.UploadInlineMediaToLease(req1Ctx, lease1, pdfContents, nil, false)
+	if err != nil {
+		t.Fatalf("req1 UploadInlineMediaToLease failed: %v", err)
+	}
+	if rewritten1[0].Parts[0].InlineData == nil || rewritten1[0].Parts[0].File != nil {
+		t.Fatalf("req1 should stay inline on Case 2 fast path, got %+v", rewritten1[0].Parts[0])
+	}
+	// 等待后台预热进入 UploadDrive 后，立刻清理 copies1、释放 lease1 并取消 req1Ctx
+	select {
+	case <-transport.uploadStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background prewarm UploadDrive to start")
+	}
+	if err := copies1.Cleanup(); err != nil {
+		t.Fatalf("copies1.Cleanup failed: %v", err)
+	}
+	if err := lease1.Release(); err != nil {
+		t.Fatalf("lease1.Release failed: %v", err)
+	}
+	cancelReq1()
+
+	// 请求 2 (keepImages=true, PDF 走 Case 3 同步路径): 与进行中的后台预热通过 doInlineUpload 合并去重
+	lease2, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+	if err != nil {
+		t.Fatalf("AcquireFor(req2) failed: %v", err)
+	}
+	defer func() { _ = lease2.Release() }()
+	type req2Out struct {
+		contents []Content
+		copies   *TemporaryFileCopies
+		err      error
+	}
+	req2Done := make(chan req2Out, 1)
+	go func() {
+		c, cp, uerr := service.UploadInlineMediaToLease(ctx, lease2, pdfContents, nil, true)
+		req2Done <- req2Out{contents: c, copies: cp, err: uerr}
+	}()
+
+	// 给请求 2 短暂时间汇入在途 doInlineUpload，然后放行单次 UploadDrive
+	time.Sleep(30 * time.Millisecond)
+	close(transport.releaseUpload)
+
+	out2 := <-req2Done
+	if out2.err != nil {
+		t.Fatalf("req2 UploadInlineMediaToLease failed: %v", out2.err)
+	}
+	defer func() { _ = out2.copies.Cleanup() }()
+	if out2.contents[0].Parts[0].File == nil || out2.contents[0].Parts[0].File.ID != "prewarm-file-1" {
+		t.Fatalf("req2 expected deduplicated FileRef prewarm-file-1, got %+v", out2.contents[0].Parts[0])
+	}
+
+	transport.mu.Lock()
+	uploadCalls := transport.uploadCalls
+	hadLease := transport.hadLeaseOnUpload
+	hadFlight := transport.hadFlightOnUp
+	transport.mu.Unlock()
+	if uploadCalls != 1 {
+		t.Fatalf("expected exactly 1 UploadDrive call via doInlineUpload dedup, got %d", uploadCalls)
+	}
+	if hadLease {
+		t.Fatal("expected prewarm UploadDrive context to detach AccountLease")
+	}
+	if !hadFlight {
+		t.Fatal("expected prewarm UploadDrive context to carry flightAccount")
+	}
+
+	// 请求 3 (keepImages=false): 命中账户内联缓存（Case 1），直接复用 prewarm-file-1，零额外上传
+	rewritten3, copies3, err := service.UploadInlineMediaToLease(ctx, lease2, pdfContents, nil, false)
+	if err != nil {
+		t.Fatalf("req3 UploadInlineMediaToLease failed: %v", err)
+	}
+	defer func() { _ = copies3.Cleanup() }()
+	if rewritten3[0].Parts[0].File == nil || rewritten3[0].Parts[0].File.ID != "prewarm-file-1" || rewritten3[0].Parts[0].InlineData != nil {
+		t.Fatalf("req3 expected cached FileRef prewarm-file-1, got %+v", rewritten3[0].Parts[0])
+	}
+	transport.mu.Lock()
+	uploadCallsAfterReq3 := transport.uploadCalls
+	transport.mu.Unlock()
+	if uploadCallsAfterReq3 != 1 {
+		t.Fatalf("expected no additional UploadDrive on Case 1 cache hit, got %d", uploadCallsAfterReq3)
 	}
 }

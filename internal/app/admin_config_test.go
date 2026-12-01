@@ -314,3 +314,150 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 		t.Fatalf("transport calls after restore = %d, want 2", got)
 	}
 }
+
+// TestAdminConfigHotKeysAndIgnoreThoughtSignatureCombined 验证新增 4 个热配置（BUILD_CHAT_MODELS / HIDE_MODELS / GENERATE_CONTENT_ACCOUNTS / SILLYTAVERN_API_KEYS）与 IGNORE_THOUGHT_SIGNATURE 组合保存无需重启且热更新立即生效
+func TestAdminConfigHotKeysAndIgnoreThoughtSignatureCombined(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	cfg := config.Default()
+	cfg.ProxyAPIKey = "sk-alpha,sk-beta"
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	acc := &aistudio.Account{
+		ID:     "acc-1@example.com",
+		Config: aistudio.DefaultAccountConfig("acc-1@example.com"),
+		State:  aistudio.AccountReady,
+		Models: []aistudio.Model{
+			{ID: "gemini-2.5-pro", Methods: []string{"generateContent"}},
+			{ID: "gemini-2.5-flash-build", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"assistant_route": true}},
+		},
+	}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{acc}, 1)
+	client := aistudio.NewClient(aistudio.ClientOptions{})
+	pooled := aistudio.NewPooledService(pool, client)
+	requests := newRequestRegistry()
+	defer requests.close()
+	service := newTrackedService(ctx, pooled, pool, requests, nil, time.Minute)
+	service.pooled = pooled
+	service.ApplyHotConfig(cfg)
+	admin := newRuntimeAdmin(ctx, pool, nil, service, requests, nil, nil, cfg)
+	admin.configPath = path
+	manager := &runtimeManager{
+		activeManagement: cfg,
+		requests:         requests,
+		current:          &runtimeGeneration{service: &stubStateService{state: "RUNNING"}, config: cfg},
+	}
+
+	value, err := admin.RuntimeConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !value.BuildChatModels || !value.IgnoreThoughtSignature || !value.StripThoughtSignatures {
+		t.Fatalf("unexpected defaults: build_chat_models=%v ignore=%v strip=%v", value.BuildChatModels, value.IgnoreThoughtSignature, value.StripThoughtSignatures)
+	}
+
+	value.BuildChatModels = false
+	value.HideModels = "gemini-2.5-pro"
+	value.GenerateContentAccounts = "acc-1@example.com"
+	value.SillyTavernAPIKeys = "sk-alpha"
+	value.IgnoreThoughtSignature = false
+
+	updated, err := admin.UpdateRuntimeConfig(ctx, value)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig failed: %v", err)
+	}
+	decorated := manager.decorateRuntimeConfig(updated, cfg)
+	if decorated.ServiceRestartRequired || decorated.ManagementRestartRequired {
+		t.Fatalf("saving 4 new hot keys + IgnoreThoughtSignature should not require restart: %+v", decorated)
+	}
+	if updated.BuildChatModels || updated.HideModels != "gemini-2.5-pro" ||
+		updated.GenerateContentAccounts != "acc-1@example.com" || updated.SillyTavernAPIKeys != "sk-alpha" ||
+		updated.IgnoreThoughtSignature || updated.StripThoughtSignatures {
+		t.Fatalf("unexpected updated DTO: %+v", updated)
+	}
+
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if saved.BuildChatModels || saved.HideModels != "gemini-2.5-pro" ||
+		saved.GenerateContentAccounts != "acc-1@example.com" || saved.SillyTavernAPIKeys != "sk-alpha" ||
+		saved.IgnoreThoughtSignature || saved.StripThoughtSignatures {
+		t.Fatalf("unexpected saved config: %+v", saved)
+	}
+	service.ApplyHotConfig(saved)
+	if pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = true, want false")
+	}
+	if err := service.modelUnavailable("gemini-2.5-pro"); err == nil {
+		t.Fatal("expected hidden model gemini-2.5-pro to be rejected after hot reload")
+	}
+	if err := service.modelUnavailable("gemini-2.5-flash-build"); err == nil {
+		t.Fatal("expected -build chat model to be rejected when BUILD_CHAT_MODELS=false")
+	}
+	settings := requestSettingsOf(saved)
+	if !settings.sillyTavern(aistudio.ContextWithAPIKey(ctx, "sk-alpha")) {
+		t.Fatal("expected sk-alpha to match SillyTavernAPIKeys")
+	}
+	if settings.sillyTavern(aistudio.ContextWithAPIKey(ctx, "sk-beta")) {
+		t.Fatal("expected sk-beta not to match SillyTavernAPIKeys")
+	}
+}
+
+// TestAcquireWarmLeasePreferredStandbyAndWarmSticky 验证分层粘性在冷备唤醒与温热 pendingProof 过滤中的行为
+func TestAcquireWarmLeasePreferredStandbyAndWarmSticky(t *testing.T) {
+	model := aistudio.Model{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}
+	accCached := &aistudio.Account{ID: "acc-cached", Config: aistudio.DefaultAccountConfig("acc-cached"), State: aistudio.AccountReady, Models: []aistudio.Model{model}}
+	accWarm := &aistudio.Account{ID: "acc-warm", Config: aistudio.DefaultAccountConfig("acc-warm"), State: aistudio.AccountReady, Models: []aistudio.Model{model}}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{accCached, accWarm}, 2)
+
+	// 1. 大附件强粘性 (PreferIdlePage=false)：缓存号处于冷态 StandbyReady 而无缓存号在 WarmAvailable 时，应优先唤醒缓存号
+	largeSel := aistudio.AccountSelection{
+		ModelID:             "gemini-2.5-flash",
+		Method:              "generateContent",
+		PreferredAccountIDs: []string{"acc-cached"},
+		PreferIdlePage:      false,
+	}
+	if got := preferredStandbyAccount(largeSel, []string{"acc-cached"}, []string{"acc-warm"}, false, true); got != "acc-cached" {
+		t.Fatalf("preferredStandbyAccount(large cold cached) = %q, want acc-cached", got)
+	}
+	// 无 Worker 扩容/驱逐名额时不死锁，返回空以退回热可用账户
+	if got := preferredStandbyAccount(largeSel, []string{"acc-cached"}, []string{"acc-warm"}, false, false); got != "" {
+		t.Fatalf("preferredStandbyAccount(no capacity) = %q, want empty", got)
+	}
+	// 缓存号已在 warmAvailable 时不需要冷唤醒
+	if got := preferredStandbyAccount(largeSel, nil, []string{"acc-warm", "acc-cached"}, false, true); got != "" {
+		t.Fatalf("preferredStandbyAccount(cached already warm) = %q, want empty", got)
+	}
+
+	// 2. 小附件弹性 (PreferIdlePage=true)：缓存号冷态时不触发冷唤醒，直接走 warmAvailable
+	smallSel := largeSel
+	smallSel.PreferIdlePage = true
+	if got := preferredStandbyAccount(smallSel, []string{"acc-cached"}, []string{"acc-warm"}, false, true); got != "" {
+		t.Fatalf("preferredStandbyAccount(small cold cached) = %q, want empty", got)
+	}
+
+	// 3. 当 acc-cached 在 warmAvailable 中且正在等待 proof（active==1, pendingProofs==1）时：
+	//    大附件强粘性 (PreferIdlePage=false) hasWarmPreferred 必须返回 true，不被 WithoutPendingProofs 跳过；
+	//    小附件弹性 (PreferIdlePage=true) hasWarmPreferred 必须返回 false，立即退让给空闲的 acc-warm。
+	lease, err := pool.AcquireFor(context.Background(), aistudio.AccountSelection{
+		ModelID:   "gemini-2.5-flash",
+		Method:    "generateContent",
+		AccountID: "acc-cached",
+	})
+	if err != nil {
+		t.Fatalf("AcquireFor(acc-cached) failed: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	warmAvailable := []string{"acc-warm", "acc-cached"}
+	if !hasWarmPreferred(pool, largeSel, warmAvailable) {
+		t.Fatal("hasWarmPreferred(large, busy cached) = false, want true")
+	}
+	if hasWarmPreferred(pool, smallSel, warmAvailable) {
+		t.Fatal("hasWarmPreferred(small, busy cached) = true, want false")
+	}
+}

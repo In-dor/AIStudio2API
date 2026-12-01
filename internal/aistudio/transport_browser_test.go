@@ -215,6 +215,44 @@ func TestBrowserResponseBodyAbnormalDisruption(t *testing.T) {
 	if anonStillPresent {
 		t.Fatalf("expected anonymous key %q to be retired", anonKey)
 	}
+
+	// context.Canceled 与 context.DeadlineExceeded 不应触发 pool.retire，连接池应保持完整
+	for _, cancelErr := range []error{
+		context.Canceled,
+		fmt.Errorf("stream canceled: %w", context.Canceled),
+		context.DeadlineExceeded,
+		fmt.Errorf("stream timeout: %w", context.DeadlineExceeded),
+	} {
+		pool = &firefoxConnPool{
+			conns: map[string][]*http2.ClientConn{
+				targetAddr: nil,
+				otherAddr:  nil,
+				anonKey:    nil,
+			},
+			experienced: map[*http2.ClientConn]bool{},
+			added:       make(chan struct{}),
+		}
+		body = &browserResponseBody{
+			body:    errReadCloser{err: cancelErr},
+			source:  &fhttp.Response{},
+			trailer: stdhttp.Header{},
+			pool:    pool,
+			address: targetAddr,
+			class:   requestClass{},
+		}
+		_, err = body.Read(buf)
+		if !errors.Is(err, cancelErr) {
+			t.Fatalf("expected %v, got %v", cancelErr, err)
+		}
+		pool.mu.Lock()
+		_, targetStillPresent = pool.conns[targetAddr]
+		_, otherStillPresent = pool.conns[otherAddr]
+		_, anonStillPresent = pool.conns[anonKey]
+		pool.mu.Unlock()
+		if !targetStillPresent || !otherStillPresent || !anonStillPresent {
+			t.Fatalf("err %v should NOT retire any pool key (target=%v other=%v anon=%v)", cancelErr, targetStillPresent, otherStillPresent, anonStillPresent)
+		}
+	}
 }
 
 func TestBrowserResponseBodySyncTrailerNilSource(t *testing.T) {

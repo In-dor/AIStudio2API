@@ -80,6 +80,12 @@ func ContextWithAPIKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, apiKeyContextKey{}, key)
 }
 
+// APIKeyFromContext 返回请求上下文中所用的 API key，没有时为空
+func APIKeyFromContext(ctx context.Context) string {
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	return key
+}
+
 // accountContextKey 是请求上下文中指定账户的键
 type accountContextKey struct{}
 
@@ -111,6 +117,31 @@ func (p *AccountPool) SetAPIKeyAccounts(accounts map[string][]string) {
 	defer p.mu.Unlock()
 	p.apiKeyAccounts = maps.Clone(accounts)
 	p.notifyLocked()
+}
+
+// SetGenerateContentAccounts 设置被迁移到任务接口的模型改走 GenerateContent 的账户
+func (p *AccountPool) SetGenerateContentAccounts(accountIDs []string) {
+	accounts := make(map[string]bool, len(accountIDs))
+	for _, accountID := range accountIDs {
+		accounts[accountID] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.generateContentAccounts = accounts
+}
+
+// routeFor 返回模型选路 route 在租约账户上的实际选路：账户设为改走 GenerateContent 时，被迁移到任务接口的模型（后台任务的模型目标）改走 GenerateContent
+func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
+	if !route.IsModel() || !route.IsTask() {
+		return route
+	}
+	l.pool.mu.Lock()
+	generateContent := l.pool.generateContentAccounts[l.account.ID]
+	l.pool.mu.Unlock()
+	if generateContent {
+		return ResolveInteractionRouting(0, false)
+	}
+	return route
 }
 
 // ScopedSelection 把请求指定的账户、所用 API key 与模型绑定的账户并入选择，指定账户与绑定资源的选择不受模型绑定限制
@@ -327,54 +358,25 @@ func (p *AccountPool) channelCandidatesLocked(indices []int, selection AccountSe
 			candidates = append(candidates, channelCandidate{index: index, channel: channel})
 		}
 	}
+	if p.routingStrategy != "round-robin" || len(indices) <= 1 && len(channels) <= 1 {
+		return candidates
+	}
+	scope := selectionAccessScope(selection)
+	byPair := p.lastUsed[scope]
 	rank := func(channel Channel) int { return slices.Index(channels, channel) }
-	if p.routingStrategy == "round-robin" && (len(indices) > 1 || len(channels) > 1) {
-		scope := selectionAccessScope(selection)
-		byPair := p.lastUsed[scope]
-		sort.SliceStable(candidates, func(left, right int) bool {
-			leftID := p.accounts[candidates[left].index].ID
-			rightID := p.accounts[candidates[right].index].ID
-			leftUsed := byPair[channelUseKey{accountID: leftID, channel: candidates[left].channel}]
-			rightUsed := byPair[channelUseKey{accountID: rightID, channel: candidates[right].channel}]
-			if diff := compareLastUsed(leftUsed, rightUsed); diff != 0 {
-				return diff < 0
-			}
-			if leftID != rightID {
-				return leftID < rightID
-			}
-			return rank(candidates[left].channel) < rank(candidates[right].channel)
-		})
-	}
-	if len(selection.InlineMediaKeys) > 0 && len(candidates) > 1 {
-		now := time.Now().UTC()
-		hits := make(map[int]int, len(indices))
-		for _, index := range indices {
-			if _, exists := hits[index]; !exists {
-				hits[index] = p.inlineMediaHitsLocked(p.accounts[index], selection.InlineMediaKeys, now)
-			}
+	sort.SliceStable(candidates, func(left, right int) bool {
+		leftID := p.accounts[candidates[left].index].ID
+		rightID := p.accounts[candidates[right].index].ID
+		leftUsed := byPair[channelUseKey{accountID: leftID, channel: candidates[left].channel}]
+		rightUsed := byPair[channelUseKey{accountID: rightID, channel: candidates[right].channel}]
+		if diff := compareLastUsed(leftUsed, rightUsed); diff != 0 {
+			return diff < 0
 		}
-		sort.SliceStable(candidates, func(left, right int) bool {
-			leftHits := hits[candidates[left].index]
-			rightHits := hits[candidates[right].index]
-			if leftHits != rightHits {
-				return leftHits > rightHits
-			}
-			if leftHits > 0 {
-				leftID, rightID := p.accounts[candidates[left].index].ID, p.accounts[candidates[right].index].ID
-				if leftID != rightID {
-					if p.routingStrategy != "round-robin" {
-						leftRank, rightRank := p.accountRankLocked(leftID), p.accountRankLocked(rightID)
-						if leftRank != rightRank {
-							return leftRank < rightRank
-						}
-					}
-					return leftID < rightID
-				}
-				return rank(candidates[left].channel) < rank(candidates[right].channel)
-			}
-			return false
-		})
-	}
+		if leftID != rightID {
+			return leftID < rightID
+		}
+		return rank(candidates[left].channel) < rank(candidates[right].channel)
+	})
 	return candidates
 }
 

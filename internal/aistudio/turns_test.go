@@ -1,7 +1,10 @@
 package aistudio
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -223,5 +226,131 @@ func TestSanitizeThoughtSignaturesParallelCallsInteractionSingleThoughtStep(t *t
 	}
 	if steps[2].([]any)[3] == nil || steps[3].([]any)[3] == nil {
 		t.Fatalf("expected parallel tool_call steps at indices 2 and 3: %s", body)
+	}
+}
+
+// TestDropUnsupportedAssistantMediaWithSanitizeThoughtSignatures 验证 PR #336 不支持媒体过滤与思考签名剥离联合工作（无空占位 Part 残留）以及 CountTokens droppedMedia.restore 位置对齐
+func TestDropUnsupportedAssistantMediaWithSanitizeThoughtSignatures(t *testing.T) {
+	rawContents := []Content{
+		{
+			Role:  RoleUser,
+			Parts: []Part{{Text: "Show me the files"}},
+		},
+		{
+			Role: RoleAssistant,
+			Parts: []Part{
+				{
+					InlineData:       NewBlob("application/octet-stream", []byte{0x01, 0x02}),
+					ThoughtSignature: "sig-unsupported",
+				},
+				{
+					InlineData:       NewBlob("image/png", []byte("png-ok")),
+					ThoughtSignature: "sig-supported-png",
+				},
+				{
+					Text:             "Here is the image",
+					ThoughtSignature: "sig-text",
+				},
+			},
+		},
+		{
+			Role: RoleAssistant,
+			Parts: []Part{
+				{
+					InlineData:       NewBlob("application/x-executable", []byte{0x7f, 'E', 'L', 'F'}),
+					ThoughtSignature: "sig-only-unsupported",
+				},
+			},
+		},
+		{
+			Role:  RoleUser,
+			Parts: []Part{{Text: "Thanks"}},
+		},
+	}
+
+	// 1. Generate 路径顺序：DropUnsupportedAssistantMedia -> sanitizeThoughtSignatures
+	dropped := DropUnsupportedAssistantMedia(rawContents)
+	sanitized := sanitizeThoughtSignatures(dropped)
+	if len(sanitized) != 3 {
+		t.Fatalf("generate path expected 3 turns (empty unsupported assistant turn dropped), got %d: %+v", len(sanitized), sanitized)
+	}
+	if len(sanitized[1].Parts) != 2 {
+		t.Fatalf("turn 1 expected 2 parts (png + text, no empty signature placeholder), got %d: %+v", len(sanitized[1].Parts), sanitized[1].Parts)
+	}
+	for i, part := range sanitized[1].Parts {
+		if !partHasPayload(part) || part.ThoughtSignature != "" {
+			t.Fatalf("turn 1 part %d invalid after sanitize: %+v", i, part)
+		}
+	}
+	if sanitized[1].Parts[0].InlineData == nil || sanitized[1].Parts[0].InlineData.MIME != "image/png" || sanitized[1].Parts[1].Text != "Here is the image" {
+		t.Fatalf("unexpected turn 1 parts: %+v", sanitized[1].Parts)
+	}
+
+	// 2. CountTokens 路径顺序：sanitizeThoughtSignatures -> dropUnsupportedAssistantMedia(..., true) -> restore
+	strippedFirst := sanitizeThoughtSignatures(rawContents)
+	filtered, countMap := dropUnsupportedAssistantMedia(strippedFirst, true)
+	if countMap == nil {
+		t.Fatal("expected non-nil assistantMediaCountMap")
+	}
+	if len(filtered) != 3 || countMap.sentTurns != 3 {
+		t.Fatalf("count path expected 3 sent turns, got filtered=%d sentTurns=%d", len(filtered), countMap.sentTurns)
+	}
+	if len(filtered[1].Parts) != 2 {
+		t.Fatalf("count path turn 1 expected 2 parts (no empty signature placeholder), got %d: %+v", len(filtered[1].Parts), filtered[1].Parts)
+	}
+	for i, part := range filtered[1].Parts {
+		if !partHasPayload(part) || part.ThoughtSignature != "" {
+			t.Fatalf("count path turn 1 part %d invalid: %+v", i, part)
+		}
+	}
+
+	gotCounts := []ContentTokens{
+		{PartTokens: []int64{4}, RoleTokens: 1},
+		{PartTokens: []int64{258, 5}, RoleTokens: 1},
+		{PartTokens: []int64{2}, RoleTokens: 1},
+	}
+	restored := countMap.restore(gotCounts, false)
+	want := []ContentTokens{
+		{PartTokens: []int64{4}, RoleTokens: 1},
+		{PartTokens: []int64{0, 258, 5}, RoleTokens: 1},
+		{PartTokens: []int64{0}},
+		{PartTokens: []int64{2}, RoleTokens: 1},
+	}
+	if !reflect.DeepEqual(restored, want) {
+		t.Fatalf("restored ContentTokens = %+v, want %+v", restored, want)
+	}
+
+	// 3. 端到端验证 PooledService.CountTokens（开启忽略思考签名）：
+	//    上游收到的 JSON 不含任何思考签名或不支持媒体/空占位，返回的逐轮计数按原始位置补零对齐
+	var capturedBody []byte
+	transport := &testRPCTransport{
+		handler: func(req RPCRequest) (*RPCResponse, error) {
+			capturedBody = append([]byte(nil), req.Body...)
+			return &RPCResponse{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+				Body:       io.NopCloser(strings.NewReader(`[272,null,[[[4],1],[[258,5],1],[[2],1]]]`)),
+			}, nil
+		},
+	}
+	model := Model{ID: "gemini-2.5-flash", Methods: []string{"countTokens"}}
+	acc := &Account{ID: "acc-count", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}}
+	pool := NewAccountPool([]*Account{acc}, 1)
+	client := NewClient(ClientOptions{Transport: transport})
+	service := NewPooledService(pool, client)
+	service.SetIgnoreThoughtSignature(true)
+
+	count, err := service.CountTokens(context.Background(), TokenCountRequest{
+		Model:    "gemini-2.5-flash",
+		Contents: rawContents,
+	})
+	if err != nil {
+		t.Fatalf("PooledService.CountTokens failed: %v", err)
+	}
+	if strings.Contains(string(capturedBody), "sig-") || strings.Contains(string(capturedBody), "application/octet-stream") || strings.Contains(string(capturedBody), "application/x-executable") {
+		t.Fatalf("CountTokens wire body leaked thought signature or unsupported media: %s", capturedBody)
+	}
+	if !reflect.DeepEqual(count.Contents, want) {
+		t.Fatalf("end-to-end CountTokens.Contents = %+v, want %+v", count.Contents, want)
 	}
 }

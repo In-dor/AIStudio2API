@@ -76,11 +76,6 @@ type ClientOptions struct {
 	Static          StaticFetcher
 }
 
-type cachedDriveToken struct {
-	token     string
-	expiresAt time.Time
-}
-
 // Client 实现 AI Studio 私有协议核心
 type Client struct {
 	transport       RPCTransport
@@ -96,14 +91,61 @@ type Client struct {
 	termsAccepted   map[string]struct{}
 	disclaimers     map[string]struct{}
 	turns           *modelTurnHistory
-	driveCacheMu    sync.Mutex
-	driveTokens     map[string]cachedDriveToken
-	appFolders      map[string]string
-	driveNoAuth     map[string]time.Time
 	assistants      *assistantAppletCache
 	frontendMu      sync.Mutex
 	// frontend 是按地址解析过的官网前端主程序推荐模型
 	frontend map[string]frontendModels
+	// driveCacheMu 保护账户级 Drive access token、应用文件夹、缺少授权负缓存及在途去重表
+	driveCacheMu      sync.Mutex
+	driveTokens       map[string]cachedDriveValue
+	appFolders        map[string]cachedDriveValue
+	driveNoAuth       map[string]cachedDriveNoAuth
+	driveTokenFlights map[string]*driveStringFlight
+	appFolderFlights  map[string]*driveStringFlight
+	// inlineUploadMu 保护同账户同新附件的在途上传去重表
+	inlineUploadMu sync.Mutex
+	inlineUploads  map[inlineUploadFlightKey]*inlineUploadFlight
+}
+
+// cachedDriveValue 保存按账户与认证代次缓存的 Drive 令牌或应用文件夹 ID
+type cachedDriveValue struct {
+	value   string
+	account *Account
+	authGen uint64
+	at      time.Time
+}
+
+// cachedDriveNoAuth 保存按账户与认证代次缓存的 Drive 缺少授权负缓存条目
+type cachedDriveNoAuth struct {
+	account *Account
+	authGen uint64
+	until   time.Time
+}
+
+// driveStringFlight 合并同账户并发的 Drive 令牌或应用文件夹查询，所有等待方取消后立即中止底层调用
+// waiters 由 Client.driveCacheMu 保护
+type driveStringFlight struct {
+	waiters int
+	cancel  context.CancelFunc
+	done    chan struct{}
+	value   string
+	err     error
+}
+
+// inlineUploadFlightKey 标识同账户下同一个待上传内联附件
+type inlineUploadFlightKey struct {
+	accountID string
+	key       inlineMediaKey
+}
+
+// inlineUploadFlight 合并同账户同新附件的并发上传，所有等待方取消后才中止底层上传
+// waiters 由 Client.inlineUploadMu 保护
+type inlineUploadFlight struct {
+	waiters int
+	cancel  context.CancelFunc
+	done    chan struct{}
+	file    FileRef
+	err     error
 }
 
 // NewClient 创建协议客户端
@@ -119,35 +161,87 @@ func NewClient(options ClientOptions) *Client {
 		termsAccepted:   make(map[string]struct{}),
 		disclaimers:     make(map[string]struct{}),
 		turns:           newModelTurnHistory(),
-		driveTokens:     make(map[string]cachedDriveToken),
-		appFolders:      make(map[string]string),
-		driveNoAuth:     make(map[string]time.Time),
 		assistants:      newAssistantAppletCache(),
 		frontend:        make(map[string]frontendModels),
+		driveTokens:     make(map[string]cachedDriveValue),
+		appFolders:      make(map[string]cachedDriveValue),
+		driveNoAuth:     make(map[string]cachedDriveNoAuth),
+		inlineUploads:   make(map[inlineUploadFlightKey]*inlineUploadFlight),
 	}
 }
 
-// InvalidateDriveCache 清除指定账户的 Drive 缓存
+// accountDriveInvalidator 清理传输层上按账户缓存的 Drive discovery 与指纹状态
+type accountDriveInvalidator interface {
+	InvalidateAccountDrive(string)
+}
+
+// InvalidateDriveCache 清除账户缓存的 Drive access token、应用文件夹 ID、缺少授权负缓存及传输层 Drive 状态
 func (c *Client) InvalidateDriveCache(accountID string) {
 	c.driveCacheMu.Lock()
-	defer c.driveCacheMu.Unlock()
 	delete(c.driveTokens, accountID)
 	delete(c.appFolders, accountID)
 	delete(c.driveNoAuth, accountID)
+	c.driveCacheMu.Unlock()
+	if invalidator, ok := c.transport.(accountDriveInvalidator); ok {
+		invalidator.InvalidateAccountDrive(accountID)
+	}
+	if invalidator, ok := c.static.(accountDriveInvalidator); ok {
+		invalidator.InvalidateAccountDrive(accountID)
+	}
 }
 
-func (c *Client) isDriveAuthMissing(accountID string) bool {
+// driveNoAuthMatchesAccount 判断 Drive 缺少授权负缓存是否属于指定账户指针与认证代次；无租约直调（account == nil）时兼容匹配未过期条目
+func driveNoAuthMatchesAccount(entry cachedDriveNoAuth, account *Account, authGen uint64) bool {
+	if account == nil {
+		return true
+	}
+	return entry.account == account && entry.authGen == authGen
+}
+
+// isDriveAuthMissingFor 判断账户在指定账户指针与认证代次下是否命中未过期的 Drive 缺少授权负缓存
+func (c *Client) isDriveAuthMissingFor(accountID string, account *Account, authGen uint64) bool {
 	c.driveCacheMu.Lock()
 	defer c.driveCacheMu.Unlock()
-	until, ok := c.driveNoAuth[accountID]
+	entry, ok := c.driveNoAuth[accountID]
 	if !ok {
 		return false
 	}
-	if time.Now().Before(until) {
-		return true
+	if !time.Now().Before(entry.until) {
+		delete(c.driveNoAuth, accountID)
+		return false
 	}
-	delete(c.driveNoAuth, accountID)
-	return false
+	return driveNoAuthMatchesAccount(entry, account, authGen)
+}
+
+func (c *Client) isDriveAuthMissing(accountID string) bool {
+	return c.isDriveAuthMissingFor(accountID, nil, 0)
+}
+
+// storeDriveNoAuthFor 写入账户缺少 Drive 授权的负缓存条目，同一账户已有更新认证代次的项时不覆盖
+func (c *Client) storeDriveNoAuthFor(accountID string, account *Account, authGen uint64) {
+	c.driveCacheMu.Lock()
+	if c.driveNoAuth == nil {
+		c.driveNoAuth = make(map[string]cachedDriveNoAuth)
+	}
+	if prev, ok := c.driveNoAuth[accountID]; ok && account != nil && prev.account == account && prev.authGen > authGen {
+		c.driveCacheMu.Unlock()
+		return
+	}
+	c.driveNoAuth[accountID] = cachedDriveNoAuth{
+		account: account,
+		authGen: authGen,
+		until:   time.Now().Add(driveNoAuthCacheTTL),
+	}
+	c.driveCacheMu.Unlock()
+}
+
+// clearDriveNoAuthFor 在 Drive 授权成功获取后清除对应的负缓存条目
+func (c *Client) clearDriveNoAuthFor(accountID string, account *Account, authGen uint64) {
+	c.driveCacheMu.Lock()
+	if prev, ok := c.driveNoAuth[accountID]; ok && (account == nil || prev.account == nil || prev.account != account || prev.authGen <= authGen) {
+		delete(c.driveNoAuth, accountID)
+	}
+	c.driveCacheMu.Unlock()
 }
 
 // RPCError 保存上游状态和协议错误码

@@ -34,32 +34,14 @@ type RequestOptions struct {
 type PooledService struct {
 	pool   *AccountPool
 	client *Client
-	// options 为运行时热替换的原子请求行为快照；为空时回退读取下方兼容字段
+	// options 为运行时热替换的原子请求行为快照
 	options atomic.Pointer[RequestOptions]
-	// BuildNativeNonstream 让非流式请求优先使用具备资格的 Build 通道
-	BuildNativeNonstream bool
-	// IgnoreThoughtSignature 忽略历史消息中的思考签名以避免 400 校验错误
-	IgnoreThoughtSignature bool
-	// YouTubeLinks 把 user 文本中的 YouTube 链接作为视频外部媒体发送
-	YouTubeLinks bool
-	// DiscoverHiddenModels 让同步账户目录时探测官网前端已配置、ListModels 尚未列出的模型
-	DiscoverHiddenModels bool
-	// StripThoughtSignatures 发送前去掉对话历史中的思考签名
-	StripThoughtSignatures bool
-	// ContinuationRewrite 改写不接受以 model 轮结尾请求的模型的末尾 assistant 轮
-	ContinuationRewrite bool
-	// ContinuationPrompt 是改写末尾 assistant 轮时写入系统指令的续写提示词，为空时末尾 assistant 正文作为最后一轮 user
-	ContinuationPrompt string
 	// omniVideos 记录本进程中尚无结果文件的 Omni 视频任务：值为 nil 时仍在生成，为 error 时生成失败
 	omniVideos sync.Map
 	// inlineMediaMu 保护 inlineMediaUses
 	inlineMediaMu sync.Mutex
 	// inlineMediaUses 是本进程进行中的请求引用的内联附件文件 ID 与引用数
 	inlineMediaUses map[string]int
-	// prewarmingMu 保护 prewarming
-	prewarmingMu sync.Mutex
-	// prewarming 记录正在后台上传预热的附件键
-	prewarming map[string]struct{}
 }
 
 // SetRequestOptions 原子替换后续请求与目录同步使用的行为选项，不中断进行中的请求
@@ -68,19 +50,12 @@ func (s *PooledService) SetRequestOptions(opts RequestOptions) {
 	s.options.Store(&copyOpts)
 }
 
-// requestOptions 返回当前生效的行为选项快照
+// requestOptions 返回当前生效的行为选项快照，未设置时为零值
 func (s *PooledService) requestOptions() RequestOptions {
 	if opts := s.options.Load(); opts != nil {
 		return *opts
 	}
-	return RequestOptions{
-		BuildNativeNonstream:   s.BuildNativeNonstream,
-		YouTubeLinks:           s.YouTubeLinks,
-		DiscoverHiddenModels:   s.DiscoverHiddenModels,
-		StripThoughtSignatures: s.StripThoughtSignatures || s.IgnoreThoughtSignature,
-		ContinuationRewrite:    s.ContinuationRewrite,
-		ContinuationPrompt:     s.ContinuationPrompt,
-	}
+	return RequestOptions{}
 }
 
 // ClearHiddenModels 从内存目录与磁盘目录缓存中移除全部官网隐藏模型，返回发生变化的账户数
@@ -172,9 +147,8 @@ func NewPooledService(pool *AccountPool, client *Client) *PooledService {
 		client.setModelCatalog(accountID, catalog)
 	}
 	return &PooledService{
-		pool:       pool,
-		client:     client,
-		prewarming: make(map[string]struct{}),
+		pool:   pool,
+		client: client,
 	}
 }
 
@@ -845,7 +819,7 @@ func (l *AccountLease) InteractionRoute(modelID string) InteractionRouting {
 	if !ok {
 		return ResolveInteractionRouting(0, false)
 	}
-	return interactionRouting(model, GenerationDefaults{}, l.Channel())
+	return l.routeFor(interactionRouting(model, GenerationDefaults{}, l.Channel()))
 }
 
 // DefinitiveAuthenticationFailure 判断上游是否明确要求重新认证
@@ -966,7 +940,7 @@ func (s *PooledService) catalogFailure(ctx context.Context, lease *AccountLease,
 func (s *PooledService) SetIgnoreThoughtSignature(enabled bool) {
 	for {
 		current := s.options.Load()
-		opts := s.requestOptions()
+		var opts RequestOptions
 		if current != nil {
 			opts = *current
 		}
@@ -998,6 +972,8 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	if opts.StripThoughtSignatures {
 		request.Contents = sanitizeThoughtSignatures(request.Contents)
 	}
+	var droppedMedia *assistantMediaCountMap
+	request.Contents, droppedMedia = dropUnsupportedAssistantMedia(request.Contents, true)
 	systemOnly := len(request.Contents) == 0
 	if systemOnly {
 		if strings.TrimSpace(SystemText(request.System)) == "" {
@@ -1015,6 +991,9 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	})
 	if systemOnly && len(count.Contents) == 1 {
 		count = systemOnlyCount(count)
+	}
+	if err == nil && droppedMedia != nil {
+		count.Contents = droppedMedia.restore(count.Contents, count.System != nil)
 	}
 	return count, err
 }
