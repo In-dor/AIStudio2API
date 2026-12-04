@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1351,5 +1353,200 @@ func TestPrewarmInlineMediaDetachedAndDeduplicated(t *testing.T) {
 	transport.mu.Unlock()
 	if uploadCallsAfterReq3 != 1 {
 		t.Fatalf("expected no additional UploadDrive on Case 1 cache hit, got %d", uploadCallsAfterReq3)
+	}
+}
+
+// TestPrewarmInlineMediaAsyncStandaloneBindAndConcurrentCase3Idempotent 验证：
+// 1. 独立 prewarmInlineMediaAsync（Case 2 后台预热，无并发 Case 3）上传完成后通过 bindInlineMediaBatchAccount 落盘写入 account.runtime.Resources，且跳过 CheckImage；
+// 2. 并发 Case 2 后台预热与 Case 3 同步上传命中同一 doInlineUpload 时，双侧批量绑定幂等不产生孤儿删除；
+// 3. Case 3 同步上传图片保留并行 CheckImage。
+func TestPrewarmInlineMediaAsyncStandaloneBindAndConcurrentCase3Idempotent(t *testing.T) {
+	ctx := context.Background()
+	var checkImageCalls atomic.Int32
+	base := &testRPCTransport{
+		handler: func(req RPCRequest) (*RPCResponse, error) {
+			switch req.Method {
+			case "GenerateAccessToken":
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`["standalone-token"]`)),
+				}, nil
+			case "GetAppFolder":
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`["standalone-folder"]`)),
+				}, nil
+			case "CheckImage":
+				checkImageCalls.Add(1)
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+				}, nil
+			}
+			return &RPCResponse{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
+			}, nil
+		},
+	}
+
+	dir := t.TempDir()
+	runtimePath := filepath.Join(dir, runtimeStateName)
+	acc := &Account{
+		ID:          "acc-prewarm-standalone",
+		Directory:   dir,
+		RuntimePath: runtimePath,
+		Config:      AccountConfig{Enabled: true},
+		State:       AccountReady,
+		Models:      []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+		runtime:     accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+	}
+	pool := NewAccountPool([]*Account{acc}, 2)
+	transport := &blockingDriveRPCTransport{testRPCTransport: base}
+	client := NewClient(ClientOptions{Transport: transport})
+	service := NewPooledService(pool, client)
+
+	// 1. 独立 prewarmInlineMediaAsync（图片 <= 15MiB，无租约后台预热）：落盘绑定且不发 CheckImage
+	imgBlob := NewBlob("image/png", []byte("png-standalone-prewarm-data"))
+	imgContents := []Content{{
+		Role:  RoleUser,
+		Parts: []Part{{InlineData: imgBlob, DisplayName: "standalone.png"}},
+	}}
+	imgKey := inlineMediaKeyOf(imgContents[0].Parts[0])
+	service.prewarmInlineMediaAsync(ctx, acc, acc.authGeneration, []uploadJob{{
+		key:  imgKey,
+		name: "standalone.png",
+		blob: imgBlob,
+	}}, "")
+
+	if got := checkImageCalls.Load(); got != 0 {
+		t.Fatalf("Case 2 standalone prewarm should skip CheckImage, got %d calls", got)
+	}
+	diskState, err := readRuntime(runtimePath)
+	if err != nil {
+		t.Fatalf("readRuntime after standalone prewarm: %v", err)
+	}
+	binding, ok := diskState.Resources["prewarm-file-1"]
+	if !ok || binding.Kind != "inline-media" || binding.SHA256 != imgKey.SHA256 || binding.DisplayName != "standalone.png" {
+		t.Fatalf("expected persisted inline-media binding prewarm-file-1, got %+v", diskState.Resources)
+	}
+
+	// 后续请求应命中 Case 1 缓存，零新增上传
+	lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+	if err != nil {
+		t.Fatalf("AcquireFor failed: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+	rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, imgContents, nil, false)
+	if err != nil {
+		t.Fatalf("Case 1 UploadInlineMediaToLease failed: %v", err)
+	}
+	defer func() { _ = copies.Cleanup() }()
+	if rewritten[0].Parts[0].File == nil || rewritten[0].Parts[0].File.ID != "prewarm-file-1" {
+		t.Fatalf("expected Case 1 cache reuse of prewarm-file-1, got %+v", rewritten[0].Parts[0])
+	}
+	transport.mu.Lock()
+	if transport.uploadCalls != 1 {
+		transport.mu.Unlock()
+		t.Fatalf("expected 1 UploadDrive after Case 1 reuse, got %d", transport.uploadCalls)
+	}
+	transport.mu.Unlock()
+
+	// 2. 并发 prewarmInlineMediaAsync + Case 3 同步上传同一附件：共享 flight，双侧批量绑定幂等且不删孤儿
+	releaseShared := make(chan struct{})
+	startedShared := make(chan struct{}, 2)
+	transport.mu.Lock()
+	transport.uploadStarted = startedShared
+	transport.releaseUpload = releaseShared
+	transport.mu.Unlock()
+
+	pdfBlob := NewBlob("application/pdf", []byte("%PDF-1.4 concurrent-idempotent-bind"))
+	pdfContents := []Content{{
+		Role:  RoleUser,
+		Parts: []Part{{InlineData: pdfBlob, DisplayName: "concurrent.pdf"}},
+	}}
+	pdfKey := inlineMediaKeyOf(pdfContents[0].Parts[0])
+
+	prewarmDone := make(chan struct{})
+	go func() {
+		defer close(prewarmDone)
+		service.prewarmInlineMediaAsync(ctx, acc, acc.authGeneration, []uploadJob{{
+			key:  pdfKey,
+			name: "concurrent.pdf",
+			blob: pdfBlob,
+		}}, "")
+	}()
+	select {
+	case <-startedShared:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for concurrent prewarm UploadDrive")
+	}
+
+	type syncRes struct {
+		contents []Content
+		copies   *TemporaryFileCopies
+		err      error
+	}
+	case3Done := make(chan syncRes, 1)
+	go func() {
+		c, cp, uerr := service.UploadInlineMediaToLease(ctx, lease, pdfContents, nil, true)
+		case3Done <- syncRes{contents: c, copies: cp, err: uerr}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	close(releaseShared)
+
+	<-prewarmDone
+	res3 := <-case3Done
+	if res3.err != nil {
+		t.Fatalf("concurrent Case 3 UploadInlineMediaToLease failed: %v", res3.err)
+	}
+	defer func() { _ = res3.copies.Cleanup() }()
+	if res3.contents[0].Parts[0].File == nil || res3.contents[0].Parts[0].File.ID != "prewarm-file-2" {
+		t.Fatalf("concurrent Case 3 expected prewarm-file-2, got %+v", res3.contents[0].Parts[0])
+	}
+
+	transport.mu.Lock()
+	concurrentUploads := transport.uploadCalls
+	deletedCount := len(transport.deletedIDs)
+	transport.uploadStarted = nil
+	transport.releaseUpload = nil
+	transport.mu.Unlock()
+	if concurrentUploads != 2 {
+		t.Fatalf("expected exactly 2 total UploadDrive calls after concurrent dedup, got %d", concurrentUploads)
+	}
+	if deletedCount != 0 {
+		t.Fatalf("expected 0 orphan deletes on idempotent concurrent bind, got %d", deletedCount)
+	}
+	diskState2, err := readRuntime(runtimePath)
+	if err != nil {
+		t.Fatalf("readRuntime after concurrent bind: %v", err)
+	}
+	if got, ok := diskState2.Resources["prewarm-file-2"]; !ok || got.Kind != "inline-media" || got.SHA256 != pdfKey.SHA256 {
+		t.Fatalf("expected persisted prewarm-file-2 binding, got %+v", diskState2.Resources)
+	}
+
+	// 3. Case 3 同步上传图片（checkImage=true）必须保留 CheckImage 调用
+	case3ImgBlob := NewBlob("image/png", []byte("png-case3-check-image"))
+	case3Key := inlineMediaKeyOf(Part{InlineData: case3ImgBlob, DisplayName: "case3.png"})
+	state := &driveUploadState{token: "standalone-token", folder: "standalone-folder", tokenFromCache: true, folderFromCache: true}
+	uploadedImg, err := service.uploadInlineJob(ctx, transport, acc.ID, acc, acc.authGeneration, state, uploadJob{
+		key:  case3Key,
+		name: "case3.png",
+		blob: case3ImgBlob,
+	}, true)
+	if err != nil || uploadedImg.ID == "" {
+		t.Fatalf("Case 3 uploadInlineJob(checkImage=true) failed: file=%+v err=%v", uploadedImg, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for checkImageCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := checkImageCalls.Load(); got == 0 {
+		t.Fatal("expected Case 3 image upload to trigger CheckImage")
 	}
 }

@@ -461,3 +461,261 @@ func TestAcquireWarmLeasePreferredStandbyAndWarmSticky(t *testing.T) {
 		t.Fatal("hasWarmPreferred(small, busy cached) = true, want false")
 	}
 }
+
+type stubPageReadyService struct {
+	*aistudio.PooledService
+	onUpload   func()
+	onGenerate func()
+}
+
+func (s *stubPageReadyService) UploadInlineMediaToLease(_ context.Context, _ *aistudio.AccountLease, contents []aistudio.Content, copies *aistudio.TemporaryFileCopies, _ bool) ([]aistudio.Content, *aistudio.TemporaryFileCopies, error) {
+	if s.onUpload != nil {
+		s.onUpload()
+	}
+	return contents, copies, nil
+}
+
+func (s *stubPageReadyService) Generate(_ context.Context, _ aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
+	if s.onGenerate != nil {
+		s.onGenerate()
+	}
+	ch := make(chan aistudio.Event, 2)
+	ch <- aistudio.Event{Kind: aistudio.EventText, Text: "ok"}
+	ch <- aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}
+	close(ch)
+	return ch, nil
+}
+
+// TestRunAttemptUploadDoneWaitsForPageReadyStartup 验证 pageReadyLeaseKey 冷启租约在附件上传完成后、awaitStartup 结束前不会提前关闭 uploadDone，
+// 防止对冲定时器误将剩余 WAA 启动时间计入首字超时；同时验证 awaitStartup 失败时 defer 兜底仍会关闭 uploadDone。
+func TestRunAttemptUploadDoneWaitsForPageReadyStartup(t *testing.T) {
+	ctx := context.Background()
+	acc := &aistudio.Account{
+		ID:     "acc-page-ready@example.com",
+		Config: aistudio.DefaultAccountConfig("acc-page-ready@example.com"),
+		State:  aistudio.AccountReady,
+		Models: []aistudio.Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+	}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{acc}, 2)
+	workers := &accountWorkerManager{}
+	requests := newRequestRegistry()
+	defer requests.close()
+
+	// 子场景 1: 正常冷启 — 上传已完成但 awaitStartup 仍阻塞时，uploadDone 必须保持未关闭，直到 startup 结束
+	uploaded := make(chan struct{})
+	generated := make(chan struct{})
+	stubSvc := &stubPageReadyService{
+		onUpload:   func() { close(uploaded) },
+		onGenerate: func() { close(generated) },
+	}
+	service := newTrackedService(ctx, stubSvc, pool, requests, workers, time.Minute)
+	lease, err := pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: acc.ID, ModelID: "gemini-2.5-flash", Method: "generateContent"})
+	if err != nil {
+		t.Fatalf("AcquireFor failed: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	releaseStartup := make(chan struct{})
+	starting := startWorker(ctx, true, func(startCtx context.Context) error {
+		if onReady, ok := startCtx.Value(workerPageReadyKey{}).(func()); ok {
+			onReady()
+		}
+		<-releaseStartup
+		return nil
+	})
+	if starting.finished() {
+		t.Fatal("expected startWorker(early=true) to return before full WAA startup completes")
+	}
+	workers.holdStartup(lease, starting)
+
+	attempt := &generateAttempt{
+		lease:        lease,
+		accountLabel: acc.Config.Label,
+		startedAt:    time.Now(),
+		activity:     &upstreamActivity{},
+		done:         make(chan struct{}),
+		uploadDone:   make(chan struct{}),
+	}
+	req := aistudio.GenerateRequest{
+		ID:    "req-page-ready-1",
+		Model: "gemini-2.5-flash",
+		Contents: []aistudio.Content{{
+			Role:  aistudio.RoleUser,
+			Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("image/png", []byte("png-bytes"))}},
+		}},
+	}
+	go func() {
+		defer close(attempt.done)
+		service.runAttempt(ctx, req, "", "gemini-2.5-flash", "", attempt)
+	}()
+
+	select {
+	case <-uploaded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for UploadInlineMediaToLease")
+	}
+
+	// 附件上传已经结束，但 awaitStartup 尚未放行：uploadDone 绝对不能提前关闭，也不能进入 Generate
+	select {
+	case <-attempt.uploadDone:
+		t.Fatal("uploadDone closed before workers.awaitStartup completed")
+	case <-generated:
+		t.Fatal("Generate called before workers.awaitStartup completed")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseStartup)
+	select {
+	case <-attempt.uploadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for uploadDone after startup released")
+	}
+	select {
+	case <-attempt.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for attempt.done")
+	}
+	if attempt.err != nil {
+		t.Fatalf("attempt.err = %v, want nil", attempt.err)
+	}
+
+	// 子场景 2: awaitStartup 失败时，defer closeUploadDone() 兜底关闭 uploadDone，避免对冲等待泄露
+	lease2, err := pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: acc.ID, ModelID: "gemini-2.5-flash", Method: "generateContent"})
+	if err != nil {
+		t.Fatalf("AcquireFor(2) failed: %v", err)
+	}
+	defer func() { _ = lease2.Release() }()
+	startupErr := errors.New("waa startup failed")
+	releaseStartup2 := make(chan struct{})
+	starting2 := startWorker(ctx, true, func(startCtx context.Context) error {
+		if onReady, ok := startCtx.Value(workerPageReadyKey{}).(func()); ok {
+			onReady()
+		}
+		<-releaseStartup2
+		return startupErr
+	})
+	workers.holdStartup(lease2, starting2)
+	attempt2 := &generateAttempt{
+		lease:        lease2,
+		accountLabel: acc.Config.Label,
+		startedAt:    time.Now(),
+		activity:     &upstreamActivity{},
+		done:         make(chan struct{}),
+		uploadDone:   make(chan struct{}),
+	}
+	req2 := aistudio.GenerateRequest{
+		ID:       "req-page-ready-2",
+		Model:    "gemini-2.5-flash",
+		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hello"}}}},
+	}
+	go func() {
+		defer close(attempt2.done)
+		service.runAttempt(ctx, req2, "", "gemini-2.5-flash", "", attempt2)
+	}()
+
+	select {
+	case <-attempt2.uploadDone:
+		t.Fatal("uploadDone closed before failing awaitStartup finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(releaseStartup2)
+	select {
+	case <-attempt2.uploadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for defer closeUploadDone on startup failure")
+	}
+	select {
+	case <-attempt2.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for attempt2.done")
+	}
+	if !errors.Is(attempt2.err, startupErr) {
+		t.Fatalf("attempt2.err = %v, want %v", attempt2.err, startupErr)
+	}
+}
+
+// TestAdminConfigBuildChatProtocolAndIgnoreThoughtSignatureHotReload 验证 BUILD_CHAT_PROTOCOL 与 IGNORE_THOUGHT_SIGNATURE 联合热更新免重启、双向同步与校验拒绝
+func TestAdminConfigBuildChatProtocolAndIgnoreThoughtSignatureHotReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	cfg := config.Default()
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool := aistudio.NewAccountPool(nil, 1)
+	client := aistudio.NewClient(aistudio.ClientOptions{})
+	pooled := aistudio.NewPooledService(pool, client)
+	requests := newRequestRegistry()
+	defer requests.close()
+	service := newTrackedService(ctx, pooled, pool, requests, nil, time.Minute)
+	service.pooled = pooled
+	service.ApplyHotConfig(cfg)
+	admin := newRuntimeAdmin(ctx, pool, nil, service, requests, nil, nil, cfg)
+	admin.configPath = path
+	manager := &runtimeManager{
+		activeManagement: cfg,
+		requests:         requests,
+		current:          &runtimeGeneration{service: &stubStateService{state: "RUNNING"}, config: cfg},
+	}
+
+	value, err := admin.RuntimeConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.BuildChatProtocol != config.BuildChatProtocolAuto {
+		t.Fatalf("default BuildChatProtocol=%q want %q", value.BuildChatProtocol, config.BuildChatProtocolAuto)
+	}
+	if !value.IgnoreThoughtSignature || !value.StripThoughtSignatures {
+		t.Fatalf("default thought sig flags ignore=%v strip=%v want true", value.IgnoreThoughtSignature, value.StripThoughtSignatures)
+	}
+
+	// 同时修改 BuildChatProtocol=agency 与 IgnoreThoughtSignature=false，必须免重启并落盘往返一致
+	value.BuildChatProtocol = config.BuildChatProtocolAgency
+	value.IgnoreThoughtSignature = false
+	updated, err := admin.UpdateRuntimeConfig(ctx, value)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig failed: %v", err)
+	}
+	decorated := manager.decorateRuntimeConfig(updated, cfg)
+	if decorated.ServiceRestartRequired || decorated.ManagementRestartRequired {
+		t.Fatalf("changing BuildChatProtocol + IgnoreThoughtSignature should not require restart: %+v", decorated)
+	}
+	if updated.BuildChatProtocol != config.BuildChatProtocolAgency || updated.IgnoreThoughtSignature || updated.StripThoughtSignatures {
+		t.Fatalf("unexpected updated DTO: protocol=%q ignore=%v strip=%v", updated.BuildChatProtocol, updated.IgnoreThoughtSignature, updated.StripThoughtSignatures)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if saved.BuildChatProtocol != config.BuildChatProtocolAgency || saved.IgnoreThoughtSignature || saved.StripThoughtSignatures {
+		t.Fatalf("unexpected saved config: protocol=%q ignore=%v strip=%v", saved.BuildChatProtocol, saved.IgnoreThoughtSignature, saved.StripThoughtSignatures)
+	}
+	service.ApplyHotConfig(saved)
+	if pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = true, want false")
+	}
+
+	// 空 BuildChatProtocol 保留原保存值，同时支持通过 StripThoughtSignatures 双向回切 true
+	keepProto := updated
+	keepProto.BuildChatProtocol = ""
+	keepProto.StripThoughtSignatures = true
+	updated2, err := admin.UpdateRuntimeConfig(ctx, keepProto)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig(keep protocol) failed: %v", err)
+	}
+	if updated2.BuildChatProtocol != config.BuildChatProtocolAgency || !updated2.IgnoreThoughtSignature || !updated2.StripThoughtSignatures {
+		t.Fatalf("expected kept agency protocol and synced true flags, got protocol=%q ignore=%v strip=%v", updated2.BuildChatProtocol, updated2.IgnoreThoughtSignature, updated2.StripThoughtSignatures)
+	}
+	if !pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = false, want true")
+	}
+
+	// 非法 BuildChatProtocol 必须拒绝保存
+	invalid := updated2
+	invalid.BuildChatProtocol = "bogus"
+	if _, err := admin.UpdateRuntimeConfig(ctx, invalid); err == nil {
+		t.Fatal("expected invalid BuildChatProtocol to fail validation")
+	}
+}
