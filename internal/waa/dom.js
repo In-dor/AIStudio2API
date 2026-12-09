@@ -16,10 +16,12 @@
   const methods = {};
   const constructors = {};
   const brands = host.brands;
+  const listenerCounts = host.listenerCounts || Object.create(null);
   const realmName = host.realm;
   const topRealm = host.topRealm || null;
-  // framePhase 是本页面 60 Hz 帧时钟的随机初始相位，取值 [0, 16.67) ms，同一页面各帧共用
-  const framePhase = topRealm && topRealm.framePhase !== undefined ? topRealm.framePhase : Math.floor(Math.random() * (1000 / 60) * 100) / 100;
+  // frameMs 是本页面显示器刷新率对应的单帧毫秒数，framePhase 为同页面各帧共用的随机初始相位
+  const frameMs = profile.frameRate > 0 ? 1000 / profile.frameRate : 1000 / 60;
+  const framePhase = topRealm && topRealm.framePhase !== undefined ? topRealm.framePhase : Math.floor(Math.random() * frameMs * 100) / 100;
   // userActivation 记录顶层页面最近一次用户点击或按键的 Unix 毫秒时刻，各 Realm 共用
   const userActivation = topRealm ? topRealm.userActivation : { at: null };
   // transientActivationMs 是 Firefox dom.user_activation.transient.timeout 的瞬时激活时长
@@ -37,7 +39,10 @@
   const infos = Object.create(null);
   const protos = Object.create(null);
   const ctors = Object.create(null);
-  const parentOf = Object.create(null);
+  const parentOf = shape.interfaces.parents;
+  const ifaceAliases = Object.assign(Object.create(null), shape.interfaces.aliases || {});
+  const canonicalOf = name => ifaceAliases[name] || name;
+  const hasInterface = name => Boolean(name && Object.prototype.hasOwnProperty.call(parentOf, canonicalOf(name)));
   const singletons = Object.create(null);
   const getterCache = new Map();
   const promiseMembers = new Set(shape.promises || []);
@@ -87,7 +92,7 @@
       case 'a': return encoded.v.map(decode);
       case 'ref': return resolveRef(encoded.v);
       case 'f': return nativeFunction(encoded.v, function () {});
-      case 'o': return infos[encoded.k] || infos[encoded.c] ? create(infos[encoded.k] ? encoded.k : encoded.c) : plainObject(encoded.c);
+      case 'o': return hasInterface(encoded.k) || hasInterface(encoded.c) ? create(hasInterface(encoded.k) ? encoded.k : encoded.c) : plainObject(encoded.c);
       case 'throw': return throwCaptured(encoded.v);
       default: return undefined;
     }
@@ -133,9 +138,14 @@
     return (own && own[name]) || (exact && exact[name]) || (any && any[name]);
   };
   const readValue = (self, brand, name, declared) => {
-    if (name in brand.over) return brand.over[name];
-    const cached = brand.cache.get(name);
-    if (cached !== undefined) return cached;
+    const over = brand.over;
+    const ov = over[name];
+    if (ov !== undefined || name in over) return ov;
+    const cache = brand.cache;
+    if (cache !== null) {
+      const cached = cache.get(name);
+      if (cached !== undefined) return cached;
+    }
     const special = lookupMember(getters, memberTables && memberTables.getters, declared, brand.iface, name);
     if (special) return special.call(self, brand);
     const encoded = Object.prototype.hasOwnProperty.call(brand.values, name) ? brand.values[name] : defaultFor(brand.iface, name);
@@ -143,7 +153,9 @@
       return undefined;
     }
     const value = decode(encoded);
-    if (encoded.t === 'o' || encoded.t === 'a' || encoded.t === 'f' || stableValue(encoded, name, value)) brand.cache.set(name, value);
+    if (encoded.t === 'o' || encoded.t === 'a' || encoded.t === 'f' || stableValue(encoded, name, value)) {
+      (brand.cache || (brand.cache = new Map())).set(name, value);
+    }
     return value;
   };
   // stableValue 判断没有特殊 getter 的成员解码出的原始值或单例在之后的读取中不变
@@ -157,17 +169,14 @@
       default: return false;
     }
   };
-  const read = (self, brand, name, declared) => {
-    const value = exposed(readValue(self, brand, name, declared));
-    return value;
-  };
+  const read = (self, brand, name, declared) => readValue(self, brand, name, declared);
   const write = (self, brand, name, value, declared) => {
     const special = (declared && setters[declared + '.' + name]) || setters[brand.iface + '.' + name] || setters['*.' + name];
     if (special) return special.call(self, brand, value);
     if (/^on[a-z]+$/.test(name) && !brand.owner) return setEventHandler(brand, name, value);
     const encoded = Object.prototype.hasOwnProperty.call(brand.values, name) ? brand.values[name] : defaultFor(brand.iface, name);
     brand.over[name] = coerceLike(encoded, value);
-    brand.cache.delete(name);
+    if (brand.cache !== null) brand.cache.delete(name);
     if (brand.owner) (brand.owner.attrs || (brand.owner.attrs = new Map())).set('style', inlineStyle(brand));
   };
   const invoke = (self, brand, iface, name, args) => {
@@ -253,34 +262,51 @@
     const configurable = has(flags, 'c'), enumerable = has(flags, 'e'), writable = has(flags, 'w');
     if (entry.k === 'i') return { configurable, enumerable, writable, value: ctor };
     if (entry.k === 'v') return { configurable, enumerable, writable, value: entry.v.t === 'ref' || entry.v.t === 'o' ? undefined : decode(entry.v) };
-    if (entry.k === 'm') return { configurable, enumerable, writable, value: target === ctor ? makeStatic(iface, entry) : makeMethod(iface, entry) };
-    return { configurable, enumerable, get: entry.g ? (target === ctor ? makeStaticGetter(iface, entry) : makeGetter(iface, entry)) : undefined, set: entry.s ? makeSetter(iface, entry) : undefined };
+    if (entry.k === 'm') return { configurable, enumerable, writable, value: ctor && target === ctor ? makeStatic(iface, entry) : makeMethod(iface, entry) };
+    return { configurable, enumerable, get: entry.g ? (ctor && target === ctor ? makeStaticGetter(iface, entry) : makeGetter(iface, entry)) : undefined, set: entry.s ? makeSetter(iface, entry) : undefined };
   };
   const installEntry = (target, iface, entry, ctor) => {
     if (installable(entry)) define(target, keyOf(entry.n), entryDescriptor(target, iface, entry, ctor));
   };
-  // templateEntries 保存各接口原型按需生成的条目，与模板键顺序一致
-  const templateEntries = Object.create(null);
-  // templateProperty 生成接口原型模板中第 index 个成员，返回是否访问器、值、getter、setter 与三个属性标志
-  const templateProperty = (iface, index) => {
-    const entries = templateEntries[iface] ??= shape.members(iface).filter(installable);
-    const descriptor = entryDescriptor(protos[iface], iface, entries[index], ctors[iface]);
-    return ['get' in descriptor, descriptor.value, descriptor.get, descriptor.set, Boolean(descriptor.writable), descriptor.enumerable, descriptor.configurable];
+  // materializeProto 按形状表顺序在接口原型上定义全部成员
+  const materializeProto = (object, iface) => {
+    const ctor = getCtor(iface);
+    for (const entry of shape.members(iface)) installEntry(object, iface, entry, ctor);
   };
-  host.setTemplateResolver(templateProperty);
-  let quietCreate = 0;
-  const exposed = host.exposed;
+  const ownDescriptors = Object.create(null);
+  const ownFor = canonical => {
+    let cached = ownDescriptors[canonical];
+    if (cached !== undefined) return cached;
+    let own = shape.own[canonical];
+    for (let current = parentOf[canonical]; !own && current && !ES.has(current); current = parentOf[current]) own = shape.own[current];
+    if (!own) return (ownDescriptors[canonical] = null);
+    const list = [];
+    for (let i = 0; i < own.length; i++) {
+      const entry = own[i];
+      if (!installable(entry)) continue;
+      const key = keyOf(entry.n);
+      if (entry.k === 'v' && entry.v && (entry.v.t === 'a' || entry.v.t === 'f')) {
+        list.push({ key, entry, desc: null });
+      } else {
+        list.push({ key, entry: null, desc: entryDescriptor(null, canonical, entry, null) });
+      }
+    }
+    return (ownDescriptors[canonical] = list.length ? list : null);
+  };
   const create = (iface, values) => {
-    const info = infos[iface];
-    const proto = protos[iface] || Object.prototype;
+    const canonical = canonicalOf(iface);
+    const proto = getProto(canonical) || Object.prototype;
     const object = Object.create(proto);
-    const brand = { iface: info ? info.cn : iface, values: values || shape.defaults[iface] || {}, over: Object.create(null), cache: new Map(), children: null, parent: null, attrs: null, listeners: null, realm: api };
-    if (host.resolveInterface && !quietCreate) host.resolveInterface(brand.iface);
+    const brand = { iface: canonical, values: values || shape.defaults[canonical] || {}, over: Object.create(null), cache: null, children: null, parent: null, attrs: null, listeners: null, realm: api };
     if (brand.iface === 'Storage') return storageProxy(object, brand);
     brands.set(object, brand);
-    let own = shape.own[iface];
-    for (let current = parentOf[iface]; !own && current && !ES.has(current); current = parentOf[current]) own = shape.own[current];
-    if (own) for (const entry of own) installEntry(object, brand.iface, entry, null);
+    const own = ownFor(canonical);
+    if (own !== null) {
+      for (let i = 0; i < own.length; i++) {
+        const item = own[i];
+        define(object, item.key, item.desc !== null ? item.desc : entryDescriptor(object, canonical, item.entry, null));
+      }
+    }
     return object;
   };
   const construct = (info, args) => {
@@ -310,33 +336,57 @@
     setLength(ctor, info.l || 0);
     return ctor;
   };
-  for (const info of shape.interfaces) {
-    infos[info.n] = info;
-    if (info.cn !== info.n) continue;
-    parentOf[info.n] = info.pp && info.pp !== 'Object' && infos[info.pp] ? info.pp : (info.p || null);
-    if (ES.has(info.n) && typeof g[info.n] === 'function') {
-      ctors[info.n] = g[info.n];
-      protos[info.n] = g[info.n].prototype;
-      continue;
+  const esBuiltins = Object.create(null);
+  const existing = Object.create(null);
+  for (const key of Reflect.ownKeys(g)) existing[typeof key === 'symbol' ? '@@' + key.description.replace(/^Symbol\./, '') : key] = Object.getOwnPropertyDescriptor(g, key);
+  for (const name of ES) {
+    const desc = existing[name];
+    if (desc && typeof desc.value === 'function') esBuiltins[name] = { ctor: desc.value, proto: desc.value.prototype };
+  }
+  const getInfo = name => {
+    const canonical = canonicalOf(name);
+    let info = infos[canonical];
+    if (info !== undefined) return info;
+    if (!Object.prototype.hasOwnProperty.call(parentOf, canonical)) return undefined;
+    info = shape.iface(canonical);
+    infos[canonical] = info;
+    return info;
+  };
+  const ensureInterface = name => {
+    const canonical = canonicalOf(name);
+    if (ctors[canonical]) return true;
+    if (!Object.prototype.hasOwnProperty.call(parentOf, canonical)) return false;
+    if (ES.has(canonical) && esBuiltins[canonical]) {
+      ctors[canonical] = esBuiltins[canonical].ctor;
+      protos[canonical] = esBuiltins[canonical].proto;
+      return true;
     }
-    const proto = host.templatedObject(info.cn, info.pk.filter(([name, kind]) => memberInstallable(name, kind)).map(([name]) => name), info.pp && protos[info.pp] ? protos[info.pp] : Object.prototype);
+    const info = getInfo(canonical);
+    if (!info) return false;
+    const protoParent = info.pp && ensureInterface(info.pp) ? protos[canonicalOf(info.pp)] : Object.prototype;
+    const proto = Object.create(protoParent);
     const ctor = makeConstructor(info, proto);
-    if (info.p && ctors[info.p]) Object.setPrototypeOf(ctor, ctors[info.p]);
+    if (info.p && ensureInterface(info.p) && ctors[canonicalOf(info.p)]) Object.setPrototypeOf(ctor, ctors[canonicalOf(info.p)]);
+    ctors[canonical] = ctor;
+    protos[canonical] = proto;
     for (const entry of info.st) installEntry(ctor, info.cn, entry, ctor);
-    ctors[info.n] = ctor;
-    protos[info.n] = proto;
-  }
-  for (const info of shape.interfaces) {
-    if (info.cn !== info.n) {
-      ctors[info.n] = ctors[info.cn];
-      protos[info.n] = protos[info.cn];
-    }
-  }
-  host.interfaceParents(parentOf);
+    materializeProto(proto, info.cn);
+    return true;
+  };
+  const getCtor = name => {
+    const canonical = canonicalOf(name);
+    if (!ctors[canonical]) ensureInterface(canonical);
+    return ctors[canonical];
+  };
+  const getProto = name => {
+    const canonical = canonicalOf(name);
+    if (!protos[canonical]) ensureInterface(canonical);
+    return protos[canonical];
+  };
   const realmShape = shape[realmName];
   const windowValues = Object.assign({}, realmShape.windowValues);
   const profileWindow = (profile.window || {});
-  const windowBrand = { iface: 'Window', values: windowValues, over: Object.create(null), cache: new Map(), children: null, parent: null, attrs: null, listeners: null, realm: null };
+  const windowBrand = { iface: 'Window', values: windowValues, over: Object.create(null), cache: null, children: null, parent: null, attrs: null, listeners: null, realm: null };
   for (const [name, value] of Object.entries(profileWindow)) windowBrand.over[name] = value;
   // navigate 在 iframe 导航响应到达后把 Realm 的 Location 与文档地址提交为新地址
   if (realmName === 'frame') windowBrand.navigate = address => {
@@ -345,39 +395,28 @@
     if (singletons.document) Object.assign(brands.get(singletons.document).over, { URL: address, documentURI: address });
   };
   brands.set(g, windowBrand);
-  const windowProperties = Object.create(protos.EventTarget);
+  const windowProperties = Object.create(getProto('EventTarget'));
   const windowPropertiesLevel = realmShape.chain.find(level => level.name === 'WindowProperties');
   if (windowPropertiesLevel) for (const entry of windowPropertiesLevel.own) installEntry(windowProperties, 'WindowProperties', entry, null);
-  Object.setPrototypeOf(protos.Window, windowProperties);
-  Object.setPrototypeOf(g, protos.Window);
-  const existing = Object.create(null);
-  for (const key of Reflect.ownKeys(g)) existing[typeof key === 'symbol' ? '@@' + key.description.replace(/^Symbol\./, '') : key] = Object.getOwnPropertyDescriptor(g, key);
+  const windowProto = getProto('Window');
+  Object.setPrototypeOf(windowProto, windowProperties);
+  Object.setPrototypeOf(g, windowProto);
   const keep = Object.create(null);
   const pageGlobals = profile.globals || {};
-  for (const entry of realmShape.global) {
+  const buildGlobal = (entry, previous) => {
     const name = entry.n;
-    if (/^\d+$/.test(name) || name === 'undefined' || name === 'NaN' || name === 'Infinity') continue;
-    const key = keyOf(name);
-    if (key === undefined) continue;
     const flags = entry.f || '';
-    const previous = existing[name];
-    keep[name] = true;
-    if (previous && !previous.configurable) continue;
-    if (previous) delete g[key];
     if (entry.k === 'i') {
-      const value = ctors[name] || (previous && previous.value);
-      if (value !== undefined) define(g, key, { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), writable: has(flags, 'w'), value });
-      continue;
+      const value = getCtor(name) || (previous && previous.value);
+      return value !== undefined ? { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), writable: has(flags, 'w'), value } : null;
     }
     if (entry.k === 'm') {
       let value = previous && 'value' in previous ? previous.value : undefined;
       if (value === undefined) value = hostGlobals[name] ? nativeFunction(entry.fn || name, hostGlobals[name]) : makeMethod('Window', entry);
-      define(g, key, { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), writable: has(flags, 'w'), value });
-      continue;
+      return { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), writable: has(flags, 'w'), value };
     }
     if (entry.k === 'a') {
-      define(g, key, { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), get: entry.g ? makeGetter('Window', entry) : undefined, set: entry.s ? makeSetter('Window', entry) : undefined });
-      continue;
+      return { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), get: entry.g ? makeGetter('Window', entry) : undefined, set: entry.s ? makeSetter('Window', entry) : undefined };
     }
     if (entry.k === 'v') {
       let value = previous && 'value' in previous ? previous.value : undefined;
@@ -386,8 +425,58 @@
         const namespace = shape.namespaces[name];
         value = namespace ? namespaceObject(name, namespace) : entry.v.t === 'o' ? plainObject(entry.v.c) : entry.v.t === 'ref' ? undefined : decode(entry.v);
       }
-      define(g, key, { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), writable: has(flags, 'w'), value });
+      return { configurable: has(flags, 'c'), enumerable: has(flags, 'e'), writable: has(flags, 'w'), value };
     }
+    return null;
+  };
+  let globalEntries = realmShape.global;
+  let frameLazySet = null;
+  if (realmShape.freshKeys && realmShape.freshKeys.length) {
+    const rank = new Map(realmShape.freshKeys.map((name, index) => [name, index]));
+    const fallback = realmShape.freshKeys.length;
+    globalEntries = realmShape.global.slice().sort((a, b) => (rank.get(a.n) ?? fallback) - (rank.get(b.n) ?? fallback));
+    if (realmName === 'frame') {
+      const split = realmShape.freshKeys.indexOf('Function');
+      if (split > 0) frameLazySet = new Set(realmShape.freshKeys.slice(0, split));
+    }
+  }
+  const isDigits = text => {
+    if (!text.length) return false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c < 48 || c > 57) return false;
+    }
+    return true;
+  };
+  const lazyResolved = new Map();
+  const lazySpecs = new Map();
+  const lazyDelete = [];
+  for (const entry of globalEntries) {
+    const name = entry.n;
+    if (isDigits(name) || name === 'undefined' || name === 'NaN' || name === 'Infinity') continue;
+    const key = keyOf(name);
+    if (key === undefined) continue;
+    const flags = entry.f || '';
+    const previous = existing[name];
+    keep[name] = true;
+    if (previous && !previous.configurable) continue;
+    if (frameLazySet && frameLazySet.has(name)) {
+      if (previous) {
+        const descriptor = buildGlobal(entry, previous);
+        if (descriptor) lazyResolved.set(name, descriptor);
+        lazyDelete.push(name);
+      } else {
+        lazySpecs.set(name, entry);
+      }
+      continue;
+    }
+    if (realmName === 'top' && !previous && has(flags, 'c') && (entry.k === 'i' || entry.k === 'a' || entry.k === 'm' || (entry.k === 'v' && shape.namespaces[name]))) {
+      lazySpecs.set(name, entry);
+      continue;
+    }
+    if (previous) delete g[key];
+    const descriptor = buildGlobal(entry, previous);
+    if (descriptor) define(g, key, descriptor);
   }
   for (const name of Object.keys(existing)) {
     if (keep[name] || name.startsWith('__waa') || !existing[name].configurable) continue;
@@ -428,12 +517,10 @@
       if (path === 'document' && frameURL) Object.assign(brands.get(object).over, { URL: frameURL, documentURI: frameURL });
       singletons[path] = object;
       if (path === 'document') {
-        quietCreate++;
         const doctype = create('DocumentType', { nodeType: { t: 'n', v: 10 }, nodeName: { t: 's', v: 'html' }, nodeValue: { t: 'null' }, textContent: { t: 'null' }, name: { t: 's', v: 'html' }, publicId: { t: 's', v: '' }, systemId: { t: 's', v: '' } });
         const root = elementFor(object, 'html');
         const head = elementFor(object, 'head');
         const body = elementFor(object, 'body');
-        quietCreate--;
         brands.get(doctype).document = object;
         brands.get(object).over.doctype = doctype;
         singletons['document.documentElement'] = root;
@@ -448,60 +535,143 @@
     },
     // stableSingleton 判断已取得的单例在之后的 singleton 调用中保持同一对象；创建 document 时会替换先行创建的 document 子节点单例
     stableSingleton: path => !path.startsWith('document.') || singletons.document !== undefined,
-    ctor: name => ctors[name],
-    proto: name => protos[name],
+    ctor: name => getCtor(name),
+    proto: name => getProto(name),
+    buildGlobal: spec => buildGlobal(spec, undefined),
+    lazyResolved,
+    lazySpecs,
+    lazyDelete,
     pageOrigin: () => pageOrigin(),
+    baseURI: () => documentBaseURI(api.singleton('document')),
     userActivation,
     framePhase,
     // activate 记录一次用户点击或按键
     activate: () => { userActivation.at = host.timeOrigin + host.performanceNow(); },
     // mouseInput 按 Firefox 可信鼠标输入依次派发 types 中的事件：nodes 的布局矩形取 rects，指针与鼠标事件派发到指针下的 target，out 事件派发到指针离开的 left，坐标为 point，pointermove 与 mousemove 的移动量为 movement，焦点从 blurred 移到 focused，pointerdown 记录一次用户点击，同一次原生输入派生的各事件共用这次输入发生时的时间戳
     mouseInput: (nodes, rects, target, left, point, movement, blurred, focused, types) => {
-      nodes.forEach((node, index) => { brandFor(node).rect = rects[index]; });
-      const [clientX, clientY] = point;
+      for (let i = 0; i < nodes.length; i++) brandFor(nodes[i]).rect = rects[i];
+      const clientX = point[0], clientY = point[1];
       const timeStamp = host.inputNow();
-      for (const type of types) {
+      let screenX, screenY;
+      for (let i = 0; i < types.length; i++) {
+        const type = types[i];
+        if (type === 'pointerdown') api.activate();
+        if (!(listenerCounts[type] > 0)) continue;
         if (type === 'change') {
           const event = create('Event');
-          Object.assign(brandFor(event).over, { type, isTrusted: true, bubbles: true, cancelable: false, composed: false, timeStamp });
+          const over = brandFor(event).over;
+          over.type = type;
+          over.isTrusted = true;
+          over.bubbles = true;
+          over.cancelable = false;
+          over.composed = false;
+          over.timeStamp = timeStamp;
           dispatch(blurred, event);
           continue;
         }
         const focus = type === 'focusin' || type === 'focusout';
         const out = type === 'pointerout' || type === 'mouseout';
+        const overType = type === 'pointerover' || type === 'mouseover';
         const pointer = type.startsWith('pointer') || type === 'click';
         const pressed = type === 'pointerdown' || type === 'mousedown';
         const changed = pressed || type === 'pointerup' || type === 'mouseup' || type === 'click';
         const moved = type === 'pointermove' || type === 'mousemove';
         const event = create(focus ? 'FocusEvent' : pointer ? 'PointerEvent' : 'MouseEvent');
         const over = brandFor(event).over;
-        Object.assign(over, { type, isTrusted: true, bubbles: true, cancelable: !focus, composed: true, view: g, detail: !focus && type !== 'mouseover' && type !== 'mouseout' && (!pointer || type === 'click') ? 1 : 0, timeStamp });
-        if (focus) over.relatedTarget = type === 'focusout' ? focused : blurred;
-        else Object.assign(over, { button: pointer && !changed ? -1 : 0, buttons: pressed ? 1 : 0, clientX, clientY, screenX: clientX + g.mozInnerScreenX, screenY: clientY + g.mozInnerScreenY, movementX: moved ? movement[0] : 0, movementY: moved ? movement[1] : 0 });
-        if (pointer) Object.assign(over, { pointerId: 0, pointerType: 'mouse', width: 1, height: 1, pressure: pressed ? 0.5 : 0, isPrimary: true, altitudeAngle: Math.PI / 2, azimuthAngle: 0 });
-        if (type === 'pointerdown') api.activate();
+        over.type = type;
+        over.isTrusted = true;
+        over.bubbles = true;
+        over.cancelable = !focus;
+        over.composed = true;
+        over.view = g;
+        over.detail = !focus && type !== 'mouseover' && type !== 'mouseout' && (!pointer || type === 'click') ? 1 : 0;
+        over.timeStamp = timeStamp;
+        if (focus) {
+          over.relatedTarget = type === 'focusout' ? focused : blurred;
+        } else {
+          if (screenX === undefined) {
+            screenX = clientX + g.mozInnerScreenX;
+            screenY = clientY + g.mozInnerScreenY;
+          }
+          over.relatedTarget = out ? target : overType ? left : null;
+          over.button = pointer && !changed ? -1 : 0;
+          over.buttons = pressed ? 1 : 0;
+          over.clientX = clientX;
+          over.clientY = clientY;
+          over.screenX = screenX;
+          over.screenY = screenY;
+          over.movementX = moved ? movement[0] : 0;
+          over.movementY = moved ? movement[1] : 0;
+        }
+        if (pointer) {
+          over.pointerId = 0;
+          over.pointerType = 'mouse';
+          over.width = 1;
+          over.height = 1;
+          over.pressure = pressed ? 0.5 : 0;
+          over.isPrimary = true;
+          over.altitudeAngle = Math.PI / 2;
+          over.azimuthAngle = 0;
+        }
         dispatch(type === 'focusout' ? blurred : type === 'focusin' ? focused : out ? left : target, event);
       }
     },
     // keyInput 按 Firefox 可信键盘输入依次向有焦点的 target 派发 types 中的事件：keydown 与 keyup 的冒号后为键名，paste 带只含 text/plain 的剪贴板数据，beforeinput 之后把 text 写入 target 再派发 input，按下非修饰键时记录一次用户按键，同一次原生输入派生的各事件共用这次输入发生时的时间戳
     keyInput: (target, text, types) => {
       const timeStamp = host.inputNow();
-      for (const entry of types) {
-        const [type, name] = entry.split(':');
-        const key = inputKeys[name];
+      for (let i = 0; i < types.length; i++) {
+        const entry = types[i];
+        const colon = entry.indexOf(':');
+        const type = colon >= 0 ? entry.slice(0, colon) : entry;
+        const name = colon >= 0 ? entry.slice(colon + 1) : '';
+        const key = name ? inputKeys[name] : undefined;
+        if (key) {
+          if (type === 'keydown' && !key.modifier) api.activate();
+        } else if (type === 'input') {
+          const isInput = isA(brandFor(target).iface, 'HTMLInputElement');
+          const setter = isInput
+            ? (inputValSetter || (inputValSetter = Object.getOwnPropertyDescriptor(getProto('HTMLInputElement'), 'value').set))
+            : (textareaValSetter || (textareaValSetter = Object.getOwnPropertyDescriptor(getProto('HTMLTextAreaElement'), 'value').set));
+          setter.call(target, text);
+        }
+        if (!(listenerCounts[type] > 0)) continue;
         const event = create(key ? 'KeyboardEvent' : type === 'paste' ? 'ClipboardEvent' : 'InputEvent');
         const over = brandFor(event).over;
-        Object.assign(over, { type, isTrusted: true, bubbles: true, cancelable: type !== 'input', composed: true, timeStamp });
+        over.type = type;
+        over.isTrusted = true;
+        over.bubbles = true;
+        over.cancelable = type !== 'input';
+        over.composed = true;
+        over.timeStamp = timeStamp;
         if (key) {
-          Object.assign(over, { view: g, detail: 0, key: name, code: key.code, keyCode: key.keyCode, which: key.keyCode, charCode: 0, location: key.location, ctrlKey: !(type === 'keyup' && name === 'Control'), altKey: false, shiftKey: false, metaKey: false, repeat: false, isComposing: false });
-          if (type === 'keydown' && !key.modifier) api.activate();
+          over.view = g;
+          over.detail = 0;
+          over.key = name;
+          over.code = key.code;
+          over.keyCode = key.keyCode;
+          over.which = key.keyCode;
+          over.charCode = 0;
+          over.location = key.location;
+          over.ctrlKey = !(type === 'keyup' && name === 'Control');
+          over.altKey = false;
+          over.shiftKey = false;
+          over.metaKey = false;
+          over.repeat = false;
+          over.isComposing = false;
         } else if (type === 'paste') {
           const data = create('DataTransfer');
-          Object.assign(brandFor(data).over, { types: Object.freeze(['text/plain']), dropEffect: 'none', effectAllowed: 'uninitialized' });
+          const dOver = brandFor(data).over;
+          dOver.types = Object.freeze(['text/plain']);
+          dOver.dropEffect = 'none';
+          dOver.effectAllowed = 'uninitialized';
           over.clipboardData = data;
         } else {
-          Object.assign(over, { view: g, detail: 0, inputType: 'insertFromPaste', data: text, dataTransfer: null, isComposing: false });
-          if (type === 'input') Object.getOwnPropertyDescriptor(protos[isA(brandFor(target).iface, 'HTMLInputElement') ? 'HTMLInputElement' : 'HTMLTextAreaElement'], 'value').set.call(target, text);
+          over.view = g;
+          over.detail = 0;
+          over.inputType = 'insertFromPaste';
+          over.data = text;
+          over.dataTransfer = null;
+          over.isComposing = false;
         }
         dispatch(target, event);
       }
@@ -514,8 +684,21 @@
       brandFor(deadline).remaining = remaining;
       return deadline;
     },
+    // warm 在顶层 VM 启动后的宿主空闲中预先物化请求路径热接口的原型、默认值、祖先缓存与窗口几何读取器，冷接口仍按需创建
+    warm: () => {
+      for (const name of ['Event', 'UIEvent', 'MouseEvent', 'PointerEvent', 'FocusEvent', 'KeyboardEvent', 'InputEvent', 'ClipboardEvent', 'DataTransfer', 'EventTarget', 'Node', 'Element', 'HTMLElement', 'Document', 'HTMLDocument', 'HTMLTextAreaElement', 'HTMLInputElement', 'HTMLButtonElement', 'HTMLSpanElement', 'HTMLDivElement', 'HTMLFormElement', 'HTMLLIElement', 'HTMLHeadingElement', 'HTMLParagraphElement', 'SVGElement', 'SVGSVGElement', 'SVGGElement', 'SVGPathElement', 'DOMRect', 'DOMRectReadOnly', 'NodeList', 'HTMLCollection']) {
+        getProto(name);
+        void shape.defaults[name];
+        isA(name, 'EventTarget');
+      }
+      for (const name of ['innerWidth', 'innerHeight', 'mozInnerScreenX', 'mozInnerScreenY', 'HTMLTextAreaElement', 'InputEvent', 'Event']) {
+        void g[name];
+      }
+    },
   };
   windowBrand.realm = api;
+  let inputValSetter = null;
+  let textareaValSetter = null;
   const childrenOf = brand => brand.children || (brand.children = []);
   const brandFor = node => brands.get(node);
   const isElement = node => { const brand = brandFor(node); return Boolean(brand) && isA(brand.iface, 'Element'); };
@@ -578,7 +761,8 @@
     if (brand.iface === 'HTMLIFrameElement' && !brand.contentWindow && host.createIframeWindow) {
       brand.contentWindow = host.createIframeWindow();
       syncFrames();
-      const address = resolveURL(attribute(brand, 'src') || '');
+      const rawSrc = attribute(brand, 'src');
+      const address = rawSrc ? resolveURL(rawSrc, brand.document) : '';
       if (/^https?:/i.test(address) && host.loadFrame) navigateFrame(node, brand, address);
       else host.queueTask(0, () => frameLoaded(node));
     }
@@ -603,29 +787,153 @@
     }
     return false;
   };
-  const matchesSelector = (node, selector) => {
+  // isCSSSpace 判断字符码是否属于 CSS 空白（空格、制表、换行、回车、换页）
+  const isCSSSpace = code => code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+  // trimCSSSpace 去除首尾 CSS 空白，不裁剪垂直制表符与不间断空格
+  const trimCSSSpace = text => {
+    let start = 0;
+    let end = text.length;
+    while (start < end && isCSSSpace(text.charCodeAt(start))) start++;
+    while (end > start && isCSSSpace(text.charCodeAt(end - 1))) end--;
+    return start === 0 && end === text.length ? text : text.slice(start, end);
+  };
+  // asciiLower 按 ASCII 规则把 A-Z 转为小写，不折叠非 ASCII 字符
+  const asciiLower = text => {
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 65 && code <= 90) return text.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) + 32));
+    }
+    return text;
+  };
+  // isSimpleTag 判断文本是否为纯 ASCII 标签名，供选择器快路径使用
+  const isSimpleTag = text => {
+    const len = text.length;
+    if (len === 0) return false;
+    const c0 = text.charCodeAt(0);
+    if (!((c0 >= 97 && c0 <= 122) || (c0 >= 65 && c0 <= 90))) return false;
+    for (let i = 1; i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 45 || c === 95)) return false;
+    }
+    return true;
+  };
+  // parseSelector 验证并解析整个选择器列表，语法错误抛与 Firefox 一致的 SyntaxError DOMException
+  const parseSelector = (selector, caller) => {
+    const fail = () => { throw new g.DOMException(caller + ": '" + selector + "' is not a valid selector", 'SyntaxError'); };
+    const trimmed = trimCSSSpace(selector);
+    if (!trimmed) fail();
+    if (isSimpleTag(trimmed)) return { simpleTag: asciiLower(trimmed) };
+    const rawParts = [];
+    let start = 0;
+    let depthParen = 0;
+    let depthBracket = 0;
+    let quote = 0;
+    for (let i = 0; i < trimmed.length; i++) {
+      const c = trimmed.charCodeAt(i);
+      if (quote) {
+        if (c === 92) { i++; continue; }
+        if (c === quote) quote = 0;
+        continue;
+      }
+      if (c === 34 || c === 39) { quote = c; continue; }
+      if (c === 92) { i++; continue; }
+      if ((c < 32 && !isCSSSpace(c)) || c === 127) fail();
+      if (c === 40) depthParen++;
+      else if (c === 41) { if (depthParen === 0) fail(); depthParen--; }
+      else if (c === 91) depthBracket++;
+      else if (c === 93) { if (depthBracket === 0) fail(); depthBracket--; }
+      else if (c === 44 && depthParen === 0 && depthBracket === 0) {
+        rawParts.push(trimmed.slice(start, i));
+        start = i + 1;
+      }
+    }
+    rawParts.push(trimmed.slice(start));
+    const parts = new Array(rawParts.length);
+    for (let i = 0; i < rawParts.length; i++) {
+      const text = trimCSSSpace(rawParts[i]);
+      if (!text) fail();
+      const match = /^([a-zA-Z][\w-]*|\*)?(?:#([\w-]+))?((?:\.[\w-]+)*)$/.exec(text);
+      parts[i] = match
+        ? {
+            tag: match[1] && match[1] !== '*' ? asciiLower(match[1]) : '',
+            id: match[2] || '',
+            classes: match[3] ? match[3].slice(1).split('.') : null,
+          }
+        : null;
+    }
+    return { parts };
+  };
+  // matchesParsedSelector 按预解析的选择器列表匹配单个元素
+  const matchesParsedSelector = (node, parsed) => {
     const brand = brandFor(node);
     if (!brand || !isA(brand.iface, 'Element')) return false;
-    return selector.split(',').some(part => {
-      const text = part.trim();
-      const match = /^([a-zA-Z][\w-]*|\*)?(?:#([\w-]+))?((?:\.[\w-]+)*)$/.exec(text);
-      if (!match) return false;
-      if (match[1] && match[1] !== '*' && match[1].toLowerCase() !== (brand.tag || '')) return false;
-      if (match[2] && attribute(brand, 'id') !== match[2]) return false;
-      if (match[3]) {
-        const classes = String(attribute(brand, 'class') || '').split(/\s+/);
-        for (const name of match[3].split('.').filter(Boolean)) if (!classes.includes(name)) return false;
+    if (parsed.simpleTag !== undefined) return parsed.simpleTag === (brand.tag || '');
+    const parts = parsed.parts;
+    let classes = null;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) continue;
+      if (part.tag && part.tag !== (brand.tag || '')) continue;
+      if (part.id && attribute(brand, 'id') !== part.id) continue;
+      if (part.classes) {
+        if (classes === null) classes = String(attribute(brand, 'class') || '').split(/[ \t\n\r\f]+/);
+        let all = true;
+        for (let j = 0; j < part.classes.length; j++) {
+          if (!classes.includes(part.classes[j])) { all = false; break; }
+        }
+        if (!all) continue;
       }
       return true;
-    });
+    }
+    return false;
+  };
+  const queryFirst = (root, selector, caller) => {
+    const parsed = parseSelector(String(selector), caller);
+    let found = null;
+    walk(root, node => { if (matchesParsedSelector(node, parsed)) { found = node; return true; } });
+    return found;
+  };
+  const queryAll = (root, selector, caller) => {
+    const parsed = parseSelector(String(selector), caller);
+    const found = [];
+    walk(root, node => { if (matchesParsedSelector(node, parsed)) found.push(node); });
+    return collection('NodeList', found);
   };
   const attribute = (brand, name) => brand.attrs ? brand.attrs.get(name) ?? null : null;
   const inlineStyle = brand => Object.entries(brand.over).filter(([, value]) => value !== '').map(([name, value]) => name.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase()) + ': ' + value + ';').join(' ');
-  const resolveURL = value => {
-    if (!value || /^[a-z][a-z0-9+.-]*:/i.test(value)) return value;
-    const origin = profile.location ? profile.location.origin : '';
-    if (value.startsWith('//')) return origin.slice(0, origin.indexOf('//')) + value;
-    return origin + (value.startsWith('/') ? '' : '/') + value;
+  // documentFallbackBaseURI 返回文档忽略 <base> 时的基准地址：about:blank iframe 继承创建者文档的 baseURI，其余取完整文档地址
+  const documentFallbackBaseURI = doc => {
+    const ownerDoc = doc || api.singleton('document');
+    const docBrand = ownerDoc ? brandFor(ownerDoc) : null;
+    const docURL = docBrand ? String(readValue(ownerDoc, docBrand, 'URL') || '') : '';
+    if (docURL && docURL !== 'about:blank') return docURL;
+    if (topRealm) return topRealm.baseURI();
+    return profile.location ? profile.location.href : 'about:blank';
+  };
+  // documentBaseURI 按 HTML 规范返回文档当前的 baseURI：首个带 href 属性的 <base>、顶层页面初始 <base> 或文档回退地址
+  const documentBaseURI = doc => {
+    const ownerDoc = doc || api.singleton('document');
+    const fallback = documentFallbackBaseURI(ownerDoc);
+    if (ownerDoc) {
+      let baseHref = null;
+      walk(ownerDoc, node => {
+        const nodeBrand = brandFor(node);
+        if (nodeBrand.tag === 'base' && nodeBrand.attrs && nodeBrand.attrs.has('href')) {
+          baseHref = nodeBrand.attrs.get('href');
+          return true;
+        }
+      });
+      if (baseHref !== null) {
+        const [record] = parseURLRecord(baseHref, fallback);
+        if (record !== null) return record.href;
+      }
+    }
+    if (realmName === 'top' && profile.baseURI) return profile.baseURI;
+    return fallback;
+  };
+  const resolveURL = (value, doc) => {
+    const [record] = parseURLRecord(String(value), documentBaseURI(doc));
+    return record !== null ? record.href : String(value);
   };
   const collection = (iface, items) => {
     const object = create(iface);
@@ -648,7 +956,9 @@
   const passiveTypes = new Set(['touchstart', 'touchmove', 'wheel', 'mousewheel', 'DOMMouseScroll', 'MozMousePixelScroll']);
   const defaultPassive = (target, type) => passiveTypes.has(type) && (target === g || target === api.singleton('document') || target === api.singleton('document.documentElement') || target === api.singleton('document.body'));
   const removeListener = (brand, type, entry) => {
+    if (entry.removed) return;
     entry.removed = true;
+    if (listenerCounts[type] > 0) listenerCounts[type]--;
     const list = listenersOf(brand).get(type);
     if (list) listenersOf(brand).set(type, list.filter(item => item !== entry));
   };
@@ -662,7 +972,10 @@
       if (entry) removeListener(brand, type, entry);
       return;
     }
-    if (!entry) listenersOf(brand).set(type, [...list, { handler: true, listener: null, capture: false, once: false, passive: false, removed: false }]);
+    if (!entry) {
+      listenersOf(brand).set(type, [...list, { handler: true, listener: null, capture: false, once: false, passive: false, removed: false }]);
+      listenerCounts[type] = (listenerCounts[type] || 0) + 1;
+    }
   };
   const cancelEvent = eventBrand => {
     if (readValue(null, eventBrand, 'cancelable') && !eventBrand.passive) eventBrand.over.defaultPrevented = true;
@@ -715,17 +1028,17 @@
     const brand = brandFor(target);
     if (!brand || brand.iface === 'Window') return path;
     for (let current = brand.parent; current; current = brandFor(current).parent) path.push(current);
-    const last = path[path.length - 1];
-    const lastBrand = brandFor(last);
-    if (lastBrand && isA(lastBrand.iface, 'Document') && last === api.singleton('document')) path.push(g);
+    if (path[path.length - 1] === singletons.document) path.push(g);
     return path;
   };
   const invokeListeners = (node, event, eventBrand, name, capture) => {
     const nodeBrand = brandFor(node);
-    if (!nodeBrand) return;
+    if (!nodeBrand || nodeBrand.listeners === null) return;
+    const list = nodeBrand.listeners.get(name);
+    if (list === undefined || list.length === 0) return;
     eventBrand.over.currentTarget = node;
-    const list = nodeBrand.listeners ? (nodeBrand.listeners.get(name) || []).slice() : [];
-    for (const entry of list) {
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
       if (eventBrand.stopImmediate) break;
       if (entry.removed || entry.capture !== capture) continue;
       if (entry.once) removeListener(nodeBrand, name, entry);
@@ -753,6 +1066,12 @@
     eventBrand.over.target = target;
     eventBrand.stop = false;
     eventBrand.stopImmediate = false;
+    if (!(listenerCounts[name] > 0)) {
+      eventBrand.path = null;
+      eventBrand.over.currentTarget = null;
+      eventBrand.over.eventPhase = 0;
+      return !eventBrand.over.defaultPrevented;
+    }
     const path = eventPath(target);
     eventBrand.path = path;
     for (let index = path.length - 1; index > 0 && !eventBrand.stop; index--) {
@@ -1221,8 +1540,7 @@
     if (attributeCache.has(iface)) return attributeCache.get(iface);
     const names = [];
     for (let current = iface; current; current = parentOf[current]) {
-      const info = infos[current];
-      if (info) for (const [name, kind] of info.pk) if (kind === 'a') names.push(name);
+      if (hasInterface(current)) for (const entry of shape.members(current)) if (entry.k === 'a') names.push(entry.n);
     }
     attributeCache.set(iface, names);
     return names;
@@ -1263,20 +1581,53 @@
     'Element.outerHTML': function () { return serializeNode(this, null); },
     'FontFaceSet.ready': function (brand) { return brand.ready || (brand.ready = Promise.resolve(this)); },
     'Element.localName': brand => brand.tag,
-    'Node.baseURI': brand => { if (profile.location) return profile.location.origin + '/'; const encoded = brand.values.baseURI || defaultFor(brand.iface, 'baseURI'); return encoded ? decode(encoded) : undefined; },
+    'Node.baseURI': function (brand) {
+      const doc = isA(brand.iface, 'Document') ? this : (brand.document || api.singleton('document'));
+      return documentBaseURI(doc);
+    },
+    'HTMLBaseElement.href': brand => {
+      const raw = attribute(brand, 'href');
+      const fallback = documentFallbackBaseURI(brand.document);
+      if (raw === null) return fallback;
+      const [record] = parseURLRecord(raw, fallback);
+      return record !== null ? record.href : raw;
+    },
+    'HTMLImageElement.src': brand => {
+      const raw = attribute(brand, 'src');
+      return raw === null ? '' : resolveURL(raw, brand.document);
+    },
+    'HTMLImageElement.width': brand => {
+      const attr = attribute(brand, 'width');
+      if (attr !== null) {
+        const parsed = parseInt(attr, 10);
+        if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
+      }
+      return brand.over.naturalWidth || 0;
+    },
+    'HTMLImageElement.height': brand => {
+      const attr = attribute(brand, 'height');
+      if (attr !== null) {
+        const parsed = parseInt(attr, 10);
+        if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
+      }
+      return brand.over.naturalHeight || 0;
+    },
     'Node.nodeName': function (brand) { if (isA(brand.iface, 'Element') && brand.tag) return tagName(brand); const encoded = brand.values.nodeName || defaultFor(brand.iface, 'nodeName'); return encoded ? decode(encoded) : undefined; },
     'Element.id': brand => attribute(brand, 'id') || '',
     'Element.className': brand => attribute(brand, 'class') || '',
     'HTMLIFrameElement.contentWindow': function (brand) { if (!brand.contentWindow && connected(this) && host.createIframeWindow) brand.contentWindow = host.createIframeWindow(); return brand.contentWindow || null; },
     'HTMLElement.offsetHeight': function () { return layoutHeight(this); },
-    'HTMLIFrameElement.src': brand => resolveURL(attribute(brand, 'src') || ''),
+    'HTMLIFrameElement.src': brand => {
+      const raw = attribute(brand, 'src');
+      return raw === null ? '' : resolveURL(raw, brand.document);
+    },
     'Window.length': () => Object.getOwnPropertyNames(g).filter(name => /^\d+$/.test(name)).length,
     'HTMLElement.style': brand => {
-      let style = brand.cache.get('style');
+      let style = brand.cache !== null ? brand.cache.get('style') : undefined;
       if (!style) {
         style = create('CSSStyleProperties');
         brandFor(style).owner = brand;
-        brand.cache.set('style', style);
+        (brand.cache || (brand.cache = new Map())).set('style', style);
       }
       return style;
     },
@@ -1289,10 +1640,22 @@
     'Document.cookie': () => '',
   });
   Object.assign(setters, {
-    'HTMLImageElement.src': function (brand, value) { trustedImage(this, brand, String(value)); },
+    'HTMLBaseElement.href': (brand, value) => { (brand.attrs || (brand.attrs = new Map())).set('href', String(value)); },
+    'HTMLImageElement.src': function (brand, value) {
+      const text = String(value);
+      (brand.attrs || (brand.attrs = new Map())).set('src', text);
+      trustedImage(this, brand, text);
+    },
+    'HTMLImageElement.width': (brand, value) => {
+      (brand.attrs || (brand.attrs = new Map())).set('width', String(Number(value) >>> 0));
+    },
+    'HTMLImageElement.height': (brand, value) => {
+      (brand.attrs || (brand.attrs = new Map())).set('height', String(Number(value) >>> 0));
+    },
     'HTMLIFrameElement.src': function (brand, value) {
-      (brand.attrs || (brand.attrs = new Map())).set('src', String(value));
-      const address = resolveURL(String(value));
+      const text = String(value);
+      (brand.attrs || (brand.attrs = new Map())).set('src', text);
+      const address = resolveURL(text, brand.document);
       if (brand.contentWindow && connected(this) && /^https?:/i.test(address) && host.loadFrame) navigateFrame(this, brand, address);
     },
     'Element.id': (brand, value) => { (brand.attrs || (brand.attrs = new Map())).set('id', String(value)); },
@@ -1333,15 +1696,135 @@
     const entry = api.singleton('performance.navigationEntry');
     return entry ? [entry] : [];
   };
-  const mediaMatches = text => {
-    const match = /^\(\s*(min|max)-(width|height)\s*:\s*([\d.]+)px\s*\)$/.exec(text);
-    if (!match) return false;
-    const size = match[2] === 'width' ? g.innerWidth : g.innerHeight;
-    return match[1] === 'min' ? size >= Number(match[3]) : size <= Number(match[3]);
+  const mediaLengthUnits = { px: 1, em: 16, rem: 16, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, pt: 96 / 72, pc: 16 };
+  const mediaResolutionUnits = { dppx: 1, x: 1, dpi: 1 / 96, dpcm: 2.54 / 96 };
+  // parseMediaFeature 按 CSS 空白与 ASCII 大小写解析单个圆括号媒体特性表达式
+  const parseMediaFeature = text => {
+    const trimmed = trimCSSSpace(text);
+    if (trimmed.length < 3 || trimmed.charCodeAt(0) !== 40 || trimmed.charCodeAt(trimmed.length - 1) !== 41) return null;
+    const inner = trimCSSSpace(trimmed.slice(1, -1));
+    if (!inner) return null;
+    const colon = inner.indexOf(':');
+    const rawName = colon < 0 ? inner : trimCSSSpace(inner.slice(0, colon));
+    if (!rawName) return null;
+    for (let i = 0; i < rawName.length; i++) {
+      const c = rawName.charCodeAt(i);
+      if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 45)) return null;
+    }
+    const name = asciiLower(rawName);
+    if (colon < 0) return { name, val: null, canon: '(' + name + ')' };
+    const rawVal = trimCSSSpace(inner.slice(colon + 1));
+    if (!rawVal) return null;
+    for (let i = 0; i < rawVal.length; i++) {
+      const c = rawVal.charCodeAt(i);
+      if (c === 40 || c === 41 || c === 58) return null;
+    }
+    const val = asciiLower(rawVal);
+    return { name, val, canon: '(' + name + ': ' + val + ')' };
+  };
+  // parseMediaDimension 解析媒体查询中的 CSS 数值与单位
+  const parseMediaDimension = val => {
+    let i = 0;
+    const len = val.length;
+    if (i < len && (val.charCodeAt(i) === 43 || val.charCodeAt(i) === 45)) i++;
+    let digits = 0;
+    while (i < len && val.charCodeAt(i) >= 48 && val.charCodeAt(i) <= 57) { i++; digits++; }
+    if (i + 1 < len && val.charCodeAt(i) === 46 && val.charCodeAt(i + 1) >= 48 && val.charCodeAt(i + 1) <= 57) {
+      i++;
+      while (i < len && val.charCodeAt(i) >= 48 && val.charCodeAt(i) <= 57) { i++; digits++; }
+    }
+    if (digits === 0) return null;
+    if (i < len && val.charCodeAt(i) === 101) {
+      let j = i + 1;
+      if (j < len && (val.charCodeAt(j) === 43 || val.charCodeAt(j) === 45)) j++;
+      let expDigits = 0;
+      while (j < len && val.charCodeAt(j) >= 48 && val.charCodeAt(j) <= 57) { j++; expDigits++; }
+      if (expDigits > 0) i = j;
+    }
+    const num = Number(val.slice(0, i));
+    if (!Number.isFinite(num)) return null;
+    return { num, unit: val.slice(i) };
+  };
+  let normalizedMediaQueries = null;
+  const lookupKnownMedia = (text, parsed) => {
+    const raw = shape.mediaQueries;
+    if (!raw) return null;
+    const direct = raw[text];
+    if (Array.isArray(direct)) return direct;
+    if (!parsed) return null;
+    if (normalizedMediaQueries === null) {
+      normalizedMediaQueries = Object.create(null);
+      for (const [key, entry] of Object.entries(raw)) {
+        const item = parseMediaFeature(key);
+        if (item && (!(item.canon in normalizedMediaQueries) || key === item.canon)) normalizedMediaQueries[item.canon] = entry;
+      }
+    }
+    return normalizedMediaQueries[parsed.canon] || null;
+  };
+  // evaluateMediaQuery 按 Firefox 规则求值并规范化单个媒体特性查询
+  const evaluateMediaQuery = text => {
+    const parsed = parseMediaFeature(text);
+    const known = lookupKnownMedia(text, parsed);
+    if (!parsed) {
+      return { media: known ? known[1] : text, matches: known ? Boolean(realmName === 'top' ? known[0] : known[2]) : false };
+    }
+    const { name, val, canon } = parsed;
+    if (name === 'prefers-color-scheme') {
+      if (val === null) return { media: canon, matches: true };
+      if (val === 'dark' || val === 'light') {
+        const media = known ? known[1] : canon;
+        if (profile.colorScheme === 'dark' || profile.colorScheme === 'light') return { media, matches: profile.colorScheme === val };
+        return { media, matches: known ? Boolean(realmName === 'top' ? known[0] : known[2]) : false };
+      }
+      return { media: text, matches: false };
+    }
+    if (name === 'any-pointer' && val === 'coarse' && Number(g.navigator && g.navigator.maxTouchPoints) > 0) {
+      return { media: known ? known[1] : canon, matches: true };
+    }
+    if (name === 'orientation' && (val === 'portrait' || val === 'landscape')) {
+      const w = Number(g.innerWidth);
+      const h = Number(g.innerHeight);
+      const media = known ? known[1] : canon;
+      if (Number.isFinite(w) && Number.isFinite(h)) return { media, matches: val === 'portrait' ? h >= w : w > h };
+      return { media, matches: known ? Boolean(realmName === 'top' ? known[0] : known[2]) : false };
+    }
+    let prefix = '';
+    let base = name;
+    if (name.startsWith('min-')) { prefix = 'min'; base = name.slice(4); }
+    else if (name.startsWith('max-')) { prefix = 'max'; base = name.slice(4); }
+    if ((base === 'width' || base === 'height' || base === 'device-width' || base === 'device-height') && val !== null) {
+      const dim = parseMediaDimension(val);
+      if (!dim) return { media: text, matches: false };
+      const scale = dim.unit === '' ? (dim.num === 0 ? 1 : 0) : (mediaLengthUnits[dim.unit] || 0);
+      if (!scale) return { media: text, matches: false };
+      const px = dim.num * scale;
+      const canonUnit = dim.unit === '' ? 'px' : dim.unit;
+      const media = '(' + name + ': ' + String(dim.num === 0 ? 0 : dim.num) + canonUnit + ')';
+      const actual = base.startsWith('device-')
+        ? (g.screen ? Number(base === 'device-width' ? g.screen.width : g.screen.height) : NaN)
+        : Number(base === 'width' ? g.innerWidth : g.innerHeight);
+      if (!Number.isFinite(actual)) return { media, matches: false };
+      const matches = prefix === 'min' ? actual >= px : prefix === 'max' ? actual <= px : actual === px;
+      return { media, matches };
+    }
+    if (base === 'resolution' && val !== null) {
+      const dim = parseMediaDimension(val);
+      if (!dim || dim.num < 0) return { media: text, matches: false };
+      const scale = mediaResolutionUnits[dim.unit] || 0;
+      if (!scale) return { media: text, matches: false };
+      const target = dim.num * scale;
+      const media = '(' + name + ': ' + String(dim.num === 0 ? 0 : dim.num) + dim.unit + ')';
+      const dpr = Number(g.devicePixelRatio);
+      if (!(dpr > 0)) return { media, matches: false };
+      const matches = prefix === 'min' ? dpr + 1e-6 >= target : prefix === 'max' ? dpr - 1e-6 <= target : Math.abs(dpr - target) < 1e-4;
+      return { media, matches };
+    }
+    if (known) return { media: known[1], matches: Boolean(realmName === 'top' ? known[0] : known[2]) };
+    return { media: text, matches: false };
   };
   const styleOf = element => {
     const brand = brandFor(element);
-    const style = brand && brand.cache.get('style');
+    const style = brand && brand.cache !== null ? brand.cache.get('style') : undefined;
     return style ? brandFor(style).over : {};
   };
   const pixels = value => { const match = /^([\d.]+)px$/.exec(String(value || '')); return match ? Number(match[1]) : null; };
@@ -1359,23 +1842,39 @@
     return pixels(style.lineHeight) ?? Math.round((pixels(style.fontSize) || 16) * 1.2);
   };
   const trustedImage = (element, brand, source) => {
-    brand.over.src = source;
+    const seq = (brand.imageLoadSeq = (brand.imageLoadSeq || 0) + 1);
     brand.over.complete = false;
-    const base = api.singleton('location') ? readValue(api.singleton('location'), brandFor(api.singleton('location')), 'href') : '';
-    const origin = /^https?:\/\/[^/]+/.exec(base);
-    let absolute = source;
-    if (/^\/\//.test(source)) absolute = 'https:' + source;
-    else if (/^\//.test(source) && origin) absolute = origin[0] + source;
-    else if (!/^[a-z][a-z0-9+.-]*:/i.test(source)) absolute = base.replace(/[^/]*([?#].*)?$/, '') + source;
-    brand.over.currentSrc = absolute;
-    const finish = loaded => {
+    brand.over.currentSrc = '';
+    brand.over.naturalWidth = 0;
+    brand.over.naturalHeight = 0;
+    const absolute = resolveURL(source, brand.document);
+    const finish = (loaded, width = 0, height = 0) => {
+      if (brand.imageLoadSeq !== seq) return;
+      brand.over.currentSrc = absolute;
       brand.over.complete = true;
+      brand.over.naturalWidth = loaded ? width : 0;
+      brand.over.naturalHeight = loaded ? height : 0;
       const event = create('Event');
       Object.assign(brandFor(event).over, { type: loaded ? 'load' : 'error', timeStamp: host.performanceNow(), isTrusted: true });
       dispatch(element, event);
     };
-    if (host.loadImage) host.loadImage(absolute, finish);
-    else host.queueTask(0, () => finish(false));
+    if (/^data:/i.test(absolute)) {
+      const decoded = host.decodeDataImage(absolute);
+      host.queueTask(0, () => finish(decoded.ok, decoded.width, decoded.height));
+      return;
+    }
+    if (/^blob:/i.test(absolute)) {
+      const entry = host.blobURLs.get(absolute);
+      let decoded = { ok: false, width: 0, height: 0 };
+      if (entry) {
+        const raw = entry.bytes.byteOffset === 0 && entry.bytes.byteLength === entry.bytes.buffer.byteLength ? entry.bytes.buffer : entry.bytes.slice().buffer;
+        decoded = host.decodeBlobImage(raw, entry.type);
+      }
+      host.queueTask(0, () => finish(decoded.ok, decoded.width, decoded.height));
+      return;
+    }
+    if (/^https?:/i.test(absolute) && host.loadImage) host.loadImage(absolute, loaded => finish(Boolean(loaded), loaded ? 1 : 0, loaded ? 1 : 0));
+    else host.queueTask(0, () => finish(false, 0, 0));
   };
   const trusted = (brand, method, iface, args) => {
     const rule = brand.rules[method];
@@ -1550,6 +2049,7 @@
       if (list.some(entry => !entry.handler && entry.listener === listener && entry.capture === parsed.capture)) return;
       const entry = { listener, capture: parsed.capture, once: parsed.once, passive: parsed.passive === null ? defaultPassive(this, name) : parsed.passive, removed: false };
       listenersOf(brand).set(name, [...list, entry]);
+      listenerCounts[name] = (listenerCounts[name] || 0) + 1;
       if (parsed.signal) onAbort(parsed.signal, () => removeListener(brand, name, entry));
     },
     'EventTarget.removeEventListener': (brand, [type, listener, options]) => {
@@ -1570,11 +2070,30 @@
     'Element.append': function (brand, nodes) { for (const node of nodes) insert(this, typeof node === 'string' ? api.singleton('document').createTextNode(node) : node, null); },
     'Element.prepend': function (brand, nodes) { for (const node of nodes.reverse()) insert(this, typeof node === 'string' ? api.singleton('document').createTextNode(node) : node, childrenOf(brand)[0] || null); },
     'Element.getAttribute': (brand, [name]) => attribute(brand, String(name).toLowerCase()),
-    'Element.setAttribute': (brand, [name, value]) => { (brand.attrs || (brand.attrs = new Map())).set(String(name).toLowerCase(), String(value)); },
-    'Element.removeAttribute': (brand, [name]) => { if (brand.attrs) brand.attrs.delete(String(name).toLowerCase()); },
+    'Element.setAttribute': function (brand, [name, value]) {
+      const key = String(name).toLowerCase();
+      const text = String(value);
+      (brand.attrs || (brand.attrs = new Map())).set(key, text);
+      if (brand.iface === 'HTMLImageElement' && key === 'src') trustedImage(this, brand, text);
+    },
+    'Element.removeAttribute': (brand, [name]) => {
+      const key = String(name).toLowerCase();
+      if (brand.attrs) brand.attrs.delete(key);
+      if (brand.iface === 'HTMLImageElement' && key === 'src') {
+        brand.imageLoadSeq = (brand.imageLoadSeq || 0) + 1;
+        Object.assign(brand.over, { complete: true, currentSrc: '', naturalWidth: 0, naturalHeight: 0 });
+      }
+    },
     'Element.hasAttribute': (brand, [name]) => Boolean(brand.attrs && brand.attrs.has(String(name).toLowerCase())),
     'Element.getAttributeNames': brand => brand.attrs ? [...brand.attrs.keys()] : [],
-    'Element.matches': function (brand, [selector]) { return matchesSelector(this, String(selector)); },
+    'Element.matches': function (brand, [selector]) { return matchesParsedSelector(this, parseSelector(String(selector), 'Element.matches')); },
+    'Element.closest': function (brand, [selector]) {
+      const parsed = parseSelector(String(selector), 'Element.closest');
+      for (let node = this; node; node = brandFor(node)?.parent || null) {
+        if (matchesParsedSelector(node, parsed)) return node;
+      }
+      return null;
+    },
     'Element.getElementsByTagName': function (brand, [name]) {
       const tag = String(name);
       const lower = tag.toLowerCase();
@@ -1585,8 +2104,8 @@
       const classes = text.split(/[ \t\n\f\r]+/).filter(Boolean);
       return liveCollection(this, 'class:' + text, 'HTMLCollection', () => classes.length ? descendants(this, node => isElement(node) && classes.every(item => String(attribute(brandFor(node), 'class') || '').split(/[ \t\n\f\r]+/).includes(item))) : []);
     },
-    'Element.querySelector': function (brand, [selector]) { let found = null; walk(this, node => { if (matchesSelector(node, String(selector))) { found = node; return true; } }); return found; },
-    'Element.querySelectorAll': function (brand, [selector]) { const found = []; walk(this, node => { if (matchesSelector(node, String(selector))) found.push(node); }); return collection('NodeList', found); },
+    'Element.querySelector': function (brand, [selector]) { return queryFirst(this, selector, 'Element.querySelector'); },
+    'Element.querySelectorAll': function (brand, [selector]) { return queryAll(this, selector, 'Element.querySelectorAll'); },
     'Element.getBoundingClientRect': function () { return rect('DOMRect', layoutRect(this)); },
     'HTMLElement.click': function () {
       const event = create('PointerEvent');
@@ -1610,7 +2129,7 @@
     'Document.createDocumentFragment': function () { const node = create('DocumentFragment'); brandFor(node).document = this; return node; },
     'Document.createEvent': (brand, [type]) => {
       const iface = eventInterfaces[String(type).toLowerCase()];
-      if (!iface || !protos[iface]) throw new g.DOMException('Operation is not supported', 'NotSupportedError');
+      if (!iface || !hasInterface(iface)) throw new g.DOMException('Operation is not supported', 'NotSupportedError');
       const event = create(iface);
       brandFor(event).over.timeStamp = g.performance ? g.performance.now() : 0;
       return event;
@@ -1619,8 +2138,10 @@
     'Document.getElementById': function (brand, [id]) { let found = null; walk(this, node => { if (isElement(node) && attribute(brandFor(node), 'id') === String(id)) { found = node; return true; } }); return found; },
     'Document.getElementsByTagName': function (brand, args) { return methods['Element.getElementsByTagName'].call(this, brand, args); },
     'Document.getElementsByClassName': function (brand, args) { return methods['Element.getElementsByClassName'].call(this, brand, args); },
-    'Document.querySelector': function (brand, args) { return methods['Element.querySelector'].call(this, brand, args); },
-    'Document.querySelectorAll': function (brand, args) { return methods['Element.querySelectorAll'].call(this, brand, args); },
+    'Document.querySelector': function (brand, [selector]) { return queryFirst(this, selector, 'Document.querySelector'); },
+    'Document.querySelectorAll': function (brand, [selector]) { return queryAll(this, selector, 'Document.querySelectorAll'); },
+    'DocumentFragment.querySelector': function (brand, [selector]) { return queryFirst(this, selector, 'DocumentFragment.querySelector'); },
+    'DocumentFragment.querySelectorAll': function (brand, [selector]) { return queryAll(this, selector, 'DocumentFragment.querySelectorAll'); },
     'Document.hasFocus': () => Boolean(profile.hasFocus),
     'Event.initEvent': (brand, [type, bubbles, cancelable]) => { brand.over.type = String(type); brand.over.bubbles = Boolean(bubbles); brand.over.cancelable = Boolean(cancelable); },
     'UIEvent.initUIEvent': (brand, [type, bubbles, cancelable, view, detail]) => { Object.assign(brand.over, { type: String(type), bubbles: Boolean(bubbles), cancelable: Boolean(cancelable), view: view === undefined ? null : view, detail: Number(detail) || 0 }); },
@@ -1674,8 +2195,7 @@
       const json = value => value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || (value && typeof value.toJSON === 'function') ? value : undefined;
       const result = {};
       for (const iface of chain) {
-        const info = infos[iface];
-        if (!info || !shape.members(iface).some(entry => entry.n === 'toJSON')) continue;
+        if (!hasInterface(iface) || !shape.members(iface).some(entry => entry.n === 'toJSON')) continue;
         for (const entry of shape.members(iface)) {
           if (entry.k !== 'a' || !entry.g || /^on[a-z]/.test(entry.n)) continue;
           const value = read(this, brand, entry.n, iface);
@@ -1692,14 +2212,12 @@
     'Window.getComputedStyle': () => create('CSSStyleProperties', shape.defaults.CSSStyleProperties),
     'Window.matchMedia': (brand, [query]) => {
       const list = create('MediaQueryList');
-      const text = String(query);
-      const known = (shape.mediaQueries || {})[text];
-      Object.assign(brandFor(list).over, { media: Array.isArray(known) ? known[1] : text, matches: Array.isArray(known) ? Boolean(realmName === 'top' ? known[0] : known[2]) : mediaMatches(text) });
+      Object.assign(brandFor(list).over, evaluateMediaQuery(String(query)));
       return list;
     },
     'Window.getSelection': () => api.singleton('selection') || create('Selection'),
     'Window.requestAnimationFrame': (brand, [callback]) => {
-      const frame = 1000 / 60;
+      const frame = frameMs;
       const now = host.performanceNow();
       const next = Math.max(Math.floor((now - framePhase) / frame) * frame + framePhase + frame, animationFrameTime + frame);
       const handle = ++animationHandle;
@@ -1858,8 +2376,14 @@
     'URL.toJSON': brand => brand.url.href,
     'URL.parse:static': (brand, [input, base]) => { const [record] = parseURLRecord(input, base); return record === null ? null : newURL(record); },
     'URL.canParse:static': (brand, [input, base]) => parseURLRecord(input, base)[0] !== null,
-    'URL.createObjectURL:static': () => 'blob:' + pageOrigin() + '/' + host.randomUUID(),
-    'URL.revokeObjectURL:static': () => undefined,
+    'URL.createObjectURL:static': (brand, [object]) => {
+      const target = brandCheck(object, 'Blob');
+      if (!target) throw new TypeError('URL.createObjectURL: Argument 1 could not be converted to any of: Blob, MediaSource.');
+      const url = 'blob:' + pageOrigin() + '/' + host.randomUUID();
+      host.blobURLs.set(url, { bytes: target.bytes || new Uint8Array(0), type: String(target.over.type || '') });
+      return url;
+    },
+    'URL.revokeObjectURL:static': (brand, [url]) => { host.blobURLs.delete(String(url)); },
     'URLSearchParams.append': (brand, [name, value]) => { brand.list.push([String(name), String(value)]); updateQuery(brand); },
     'URLSearchParams.delete': (brand, [name, value]) => {
       const key = String(name);
@@ -1929,9 +2453,8 @@
     },
     'Window.blur': () => {},
   });
-  for (const info of shape.interfaces) {
-    if (ES.has(info.n) || !info.pi) continue;
-    const iface = info.n;
+  for (const iface of shape.interfaces.pi) {
+    if (ES.has(iface)) continue;
     methods[iface + '.entries'] = brand => pairIterator(iface, brand, 'key+value');
     methods[iface + '.keys'] = brand => pairIterator(iface, brand, 'key');
     methods[iface + '.values'] = brand => pairIterator(iface, brand, 'value');

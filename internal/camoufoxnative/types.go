@@ -197,4 +197,7 @@ type PageCatalog struct {
 	Bundle string
 	// BuildAgency 是页面启动数据 TSDtV 中标志 45831005 的取值，未出现或非布尔时为 nil
 	BuildAgency *bool
+	// InteractionModels 是页面启动数据 TSDtV 中标志 45898955 列出的模型名（models/<ID>），InteractionBackground 是标志 45898956 的取值
+	InteractionModels     []string
+	InteractionBackground bool
 }

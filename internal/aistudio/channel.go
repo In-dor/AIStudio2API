@@ -100,10 +100,21 @@ func contextAccount(ctx context.Context) string {
 	return accountID
 }
 
-// ContextWithSelectionScope 返回带有 source 中所用 API key 与指定账户的 ctx，供跨请求的操作沿用发起请求的选号范围
+// accountScopeContextKey 是请求准入时 API key 账户范围快照的键
+type accountScopeContextKey struct{}
+
+// ContextWithAccountScope 返回带有准入时账户范围快照的上下文，密钥热更新后在途请求不会超出该范围
+func ContextWithAccountScope(ctx context.Context, accountIDs []string) context.Context {
+	return context.WithValue(ctx, accountScopeContextKey{}, append([]string{}, accountIDs...))
+}
+
+// ContextWithSelectionScope 返回带有 source 中所用 API key、准入账户范围快照与指定账户的 ctx，供跨请求的操作沿用发起请求的选号范围
 func ContextWithSelectionScope(ctx, source context.Context) context.Context {
 	if key, ok := source.Value(apiKeyContextKey{}).(string); ok {
 		ctx = ContextWithAPIKey(ctx, key)
+	}
+	if scope, ok := source.Value(accountScopeContextKey{}).([]string); ok {
+		ctx = ContextWithAccountScope(ctx, scope)
 	}
 	if accountID := contextAccount(source); accountID != "" {
 		ctx = ContextWithAccount(ctx, accountID)
@@ -130,6 +141,18 @@ func (p *AccountPool) SetGenerateContentAccounts(accountIDs []string) {
 	p.generateContentAccounts = accounts
 }
 
+// SetBuildChatAccounts 设置专用于 -build 对话模型的账户：-build 模型只在这些账户上自动选号，其余模型不在这些账户上自动选号；号池中没有其中任何账户时不区分
+func (p *AccountPool) SetBuildChatAccounts(accountIDs []string) {
+	accounts := make(map[string]bool, len(accountIDs))
+	for _, accountID := range accountIDs {
+		accounts[accountID] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.buildChatAccounts = accounts
+	p.notifyLocked()
+}
+
 // routeFor 返回模型选路 route 在租约账户上的实际选路：账户设为改走 GenerateContent 时，被迁移到任务接口的模型（后台任务的模型目标）改走 GenerateContent
 func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
 	if !route.IsModel() || !route.IsTask() {
@@ -144,17 +167,58 @@ func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
 	return route
 }
 
+// apiKeyAllowedLocked 返回请求 API key 准入快照与当前绑定交集后的账户范围，均未绑定时 bound 为 false，调用方持有 p.mu
+func (p *AccountPool) apiKeyAllowedLocked(ctx context.Context) ([]string, bool) {
+	var allowed []string
+	if scope, bound := ctx.Value(accountScopeContextKey{}).([]string); bound {
+		allowed = append([]string{}, scope...)
+	}
+	key, _ := ctx.Value(apiKeyContextKey{}).(string)
+	if keyScope, keyBound := p.apiKeyAccounts[key]; keyBound {
+		allowed = narrowedAccounts(allowed, keyScope)
+	}
+	return allowed, allowed != nil
+}
+
+// apiKeyScope 返回请求 API key 是否绑定了账户，以及允许的账户集合
+func (p *AccountPool) apiKeyScope(ctx context.Context) (bool, map[string]struct{}) {
+	p.mu.Lock()
+	scope, bound := p.apiKeyAllowedLocked(ctx)
+	p.mu.Unlock()
+	if !bound {
+		return false, nil
+	}
+	return true, accountSet(scope)
+}
+
+// accountSet 把账户 ID 切片去空白后转为集合
+func accountSet(accountIDs []string) map[string]struct{} {
+	allowed := make(map[string]struct{}, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if accountID = strings.TrimSpace(accountID); accountID != "" {
+			allowed[accountID] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+// accountAllowed 返回账户是否在允许集合中
+func accountAllowed(allowed map[string]struct{}, accountID string) bool {
+	_, ok := allowed[accountID]
+	return ok
+}
+
 // ScopedSelection 把请求指定的账户、所用 API key 与模型绑定的账户并入选择，指定账户与绑定资源的选择不受模型绑定限制
 func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSelection) AccountSelection {
 	if selection.AccountID == "" {
 		selection.AccountID = contextAccount(ctx)
 	}
-	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()
-	keyScope, keyBound := p.apiKeyAccounts[key]
+	keyScope, keyBound := p.apiKeyAllowedLocked(ctx)
 	modelScope, modelBound := p.modelScopeLocked(selection.ModelID)
 	p.mu.Unlock()
 	if keyBound {
+		selection.keyAllowed = keyScope
 		selection.AllowedAccountIDs = narrowedAccounts(selection.AllowedAccountIDs, keyScope)
 	}
 	if modelBound && selection.AccountID == "" && selection.ResourceID == "" {
@@ -163,16 +227,27 @@ func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSele
 	return selection
 }
 
-// modelScopeLocked 返回模型绑定的账户 ID，没有绑定时 bound 为 false，调用方持有 p.mu
+// modelScopeLocked 返回模型自动选号可用的账户 ID：MODEL_ACCOUNTS 的绑定再按号池中现有的 -build 专用账户取舍，两者都没有时 bound 为 false，调用方持有 p.mu
 func (p *AccountPool) modelScopeLocked(modelID string) (scope []string, bound bool) {
-	scope, bound = p.modelAccounts[strings.TrimPrefix(strings.TrimSpace(modelID), "models/")]
-	return scope, bound
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	scope, bound = p.modelAccounts[modelID]
+	if modelID == "" || !slices.ContainsFunc(p.accounts, func(account *Account) bool { return p.buildChatAccounts[account.ID] }) {
+		return scope, bound
+	}
+	if !bound {
+		scope = make([]string, 0, len(p.accounts))
+		for _, account := range p.accounts {
+			scope = append(scope, account.ID)
+		}
+	}
+	build := IsAssistantModelID(modelID)
+	return slices.DeleteFunc(slices.Clone(scope), func(accountID string) bool { return p.buildChatAccounts[accountID] != build }), true
 }
 
-// narrowedAccounts 返回 allowed 中属于 scope 的账户，allowed 为 nil 时返回 scope
+// narrowedAccounts 返回 allowed 中属于 scope 的账户，allowed 为 nil 时返回 scope 的非 nil 副本
 func narrowedAccounts(allowed []string, scope []string) []string {
 	if allowed == nil {
-		return scope
+		return append([]string{}, scope...)
 	}
 	return slices.DeleteFunc(slices.Clone(allowed), func(id string) bool { return !slices.Contains(scope, id) })
 }

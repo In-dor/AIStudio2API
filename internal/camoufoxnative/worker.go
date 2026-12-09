@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -50,6 +51,8 @@ type Worker struct {
 	contextID  string
 	// rhythm 是账户点击与粘贴的事件节奏
 	rhythm rhythm.Rhythm
+	// profile 是账户持久化的外观、刷新率、历史深度与指针风格特征
+	profile AccountProfile
 	// page 为页面主世界中保存官方 WAA service 与受保护请求状态的对象
 	page      pageHandle
 	state     State
@@ -57,6 +60,8 @@ type Worker struct {
 	cacheLock *flock.Flock
 	// cookieOrder 是启动时写入浏览器的各 Cookie 的序号
 	cookieOrder map[cookieKey]int
+	// interactionOrigins 是已恢复 Cookie 对应站点及官网的 origin 列表，用于写入与刷新 Firefox 交互权限，由 mu 保护
+	interactionOrigins []string
 	// pageCatalog 是页面载入时目录 RPC 的响应正文
 	pageCatalog PageCatalog
 	// driveToken、driveTokenAt 与 driveDenied 是页面冷启动 GenerateAccessToken 观察到的 Drive 令牌与 401 状态
@@ -84,14 +89,45 @@ type Worker struct {
 	inputMu sync.Mutex
 	// inputWaiters 是正在等待 inputMu 的前台操作数
 	inputWaiters atomic.Int32
-	// frameMu 保护 frameBoosts 与刷新帧率的切换
+	// frameMu 保护 frameBoosts、frameClosed、unboostTimers 与刷新帧率的切换
 	frameMu sync.Mutex
 	// frameBoosts 是进行中的界面操作数，大于 0 时页面以 interactiveFrameRate 刷新
 	frameBoosts int
+	// frameClosed 表示 Worker 已开始关闭，不再发送帧率或内存回收命令
+	frameClosed bool
+	// unboostTimers 保存响应结束后尚未到期的延迟降帧定时器，由 frameMu 保护
+	unboostTimers map[*time.Timer]struct{}
 	// idle 在最后一次界面操作 idleMinimizeDelay 后发出 memory-pressure，由 frameMu 保护
 	idle *time.Timer
-	// settle 在 Worker 就绪 readyMinimizeDelay 后发出一次 memory-pressure
+	// settle 在 Worker 就绪 readyMinimizeDelay 后发出一次 memory-pressure，由 frameMu 保护
 	settle *time.Timer
+	// minimizePending 表示有一次启动期或空闲期内存回收因界面提帧而被推迟，待 frameBoosts 归零后按 readyMinimizeDelay 补发，由 frameMu 保护
+	minimizePending bool
+	// genRouteMu 与 genRouteChanged 协调同一标签页上界面 Generate（arm 至发出）与 SendProtected(GenerateContent) 互斥，避免跨请求劫持
+	genRouteMu      sync.Mutex
+	genRouteChanged chan struct{}
+	// directGen 记录各标签页正在经 SendProtected 直接发出的 GenerateContent 请求数，由 genRouteMu 保护
+	directGen map[string]int
+	// armedGen 记录各标签页当前已登记等待界面 GenerateContent 发出的状态，由 genRouteMu 保护
+	armedGen map[string]bool
+	// bridgeDirectMu 串行化主窗口桥就绪切换与 directAllowed 的增减同步，防止计数漂移
+	bridgeDirectMu sync.Mutex
+	// chromeCtxID 缓存浏览器主窗口界面层的 BiDi context ID，由 mu 保护
+	chromeCtxID string
+	// chromeSubscribed 表示已为浏览器主窗口订阅 script.message，由 mu 保护
+	chromeSubscribed bool
+	// chromeBridgeReady 表示浏览器主窗口常驻流式响应桥已安装，由 mu 保护
+	chromeBridgeReady bool
+	// chromeBridgeChID 是常驻主窗口流式响应桥使用的 script.message 通道 ID，由 mu 保护
+	chromeBridgeChID string
+	// bridgeInitMu 串行化主窗口常驻流式响应桥的首次安装
+	bridgeInitMu sync.Mutex
+	// bridgeMu 保护 bridgeStreams 与 bridgeCancel
+	bridgeMu sync.Mutex
+	// bridgeStreams 按 streamID 分发主窗口流式响应桥推送的发出确认、响应头、正文块与结束标记
+	bridgeStreams map[string]*bridgeStream
+	// bridgeCancel 结束主窗口流式响应桥的分发协程
+	bridgeCancel context.CancelFunc
 }
 
 // tabUse 是一个标签页中进行中的受保护请求数，retired 表示该标签页已被重新载入的页面替换
@@ -119,12 +155,21 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
+	accountProfile, err := loadAccountProfile(options.StorageStatePath)
+	if err != nil {
+		return nil, err
+	}
 	cacheDirectory, cacheLock, pending, err := lockAccountCache(options.StorageStatePath)
 	if err != nil {
 		return nil, err
 	}
+	if pending {
+		if _, err := cacheLock.TryLockContext(ctx, cacheLockPoll); err != nil {
+			return nil, fmt.Errorf("等待旧 Worker 释放账户浏览器缓存: %w", err)
+		}
+	}
 	options.CacheDirectory = cacheDirectory
-	worker := &Worker{cacheLock: cacheLock, options: options, tabs: make(map[string]*tabUse), rhythm: account}
+	worker := &Worker{cacheLock: cacheLock, options: options, tabs: make(map[string]*tabUse), rhythm: account, profile: accountProfile}
 	failed := true
 	defer func() {
 		if failed {
@@ -143,20 +188,18 @@ func Start(ctx context.Context, options Options) (*Worker, error) {
 			return nil, err
 		}
 	}
-	if pending {
-		if _, err := cacheLock.TryLockContext(ctx, cacheLockPoll); err != nil {
-			return nil, fmt.Errorf("等待旧 Worker 释放账户浏览器缓存: %w", err)
-		}
-	}
 	if err := worker.bootstrap(ctx, options, state); err != nil {
 		return nil, err
 	}
 	if options.Headless && !options.liveView {
-		if _, err := worker.chromeEvaluate(ctx, idleRenderingExpression); err != nil {
+		if _, err := worker.chromeEvaluate(ctx, worker.idleRenderingExpr()); err != nil {
 			return nil, fmt.Errorf("停止 Camoufox 标签页绘制: %w", err)
 		}
 		worker.idle = time.AfterFunc(idleMinimizeDelay, worker.minimizeMemory)
 		worker.settle = time.AfterFunc(readyMinimizeDelay, worker.minimizeMemory)
+	}
+	if len(worker.chats) > 0 {
+		worker.scheduleIdlePrepare(worker.chats[0])
 	}
 	failed = false
 	return worker, nil
@@ -229,6 +272,7 @@ func (worker *Worker) launch(ctx context.Context, options Options, fingerprint m
 	worker.connection = connection
 	worker.client = newBiDiClient(connection, process)
 	worker.client.rhythm = worker.rhythm
+	worker.client.pointerStyle = worker.profile.Pointer
 	sessionCtx, cancel := context.WithTimeout(ctx, browserStartupTimeout)
 	defer cancel()
 	if _, err := worker.client.command(sessionCtx, "session.new", map[string]any{"capabilities": map[string]any{}}); err != nil {
@@ -268,22 +312,43 @@ const interactiveFrameRate = 60
 // idleFrameDivisor 是无头 Worker 空闲时的 vsync 分频，页面每秒刷新 1 次
 const idleFrameDivisor = interactiveFrameRate
 
-// idleRenderingExpression 把 vsync 分频设为 idleFrameDivisor 并停止选中标签页的绘制
-var idleRenderingExpression = fmt.Sprintf("Services.prefs.setIntPref('gfx.display.frame-rate-divisor', %d); gBrowser.selectedBrowser.renderLayers = false", idleFrameDivisor)
+// idleRenderingForDivisor 返回按 divisor 设置空闲 vsync 分频并停止全部标签页图层绘制的界面层脚本
+func idleRenderingForDivisor(divisor int) string {
+	return fmt.Sprintf(
+		"Services.prefs.setIntPref('gfx.display.frame-rate-divisor', %d); for (const tab of gBrowser.tabs) { if (tab.linkedBrowser) tab.linkedBrowser.renderLayers = false; }",
+		divisor,
+	)
+}
 
-// idleMinimizeDelay 为无头 Worker 最后一次界面操作后发出 memory-pressure 的空闲时长，与 SpiderMonkey 后端的空闲收缩 GC 相同
-const idleMinimizeDelay = 5 * time.Minute
+// idleRenderingExpr 按账户刷新率计算空闲 1 Hz 所需的 vsync 分频表达式
+func (worker *Worker) idleRenderingExpr() string {
+	divisor := max(interactiveFrameRate, worker.profile.FrameRate)
+	return idleRenderingForDivisor(divisor)
+}
+
+// idleMinimizeDelay 为无头 Worker 最后一次界面操作后发出 memory-pressure 的空闲时长
+const idleMinimizeDelay = 25 * time.Second
 
 // readyMinimizeDelay 为无头 Worker 就绪后发出一次 memory-pressure 的延迟，回收浏览器启动与首次载入留下的渲染目标与 GC 垃圾
 const readyMinimizeDelay = 2 * time.Second
 
-// minimizeMemory 在没有进行中的界面操作时发出 memory-pressure heap-minimize，各进程回收 GC 堆与软件 WebRender 的渲染缓存
+// responseUnboostDelay 为流式响应结束后保持高刷新帧率的宽限时长，覆盖伴随 CountTokens、HaTS 与页面后台动画帧
+var responseUnboostDelay = 3 * time.Second
+
+// minimizeMemory 在没有进行中的界面操作时发出 memory-pressure heap-minimize，各进程回收 GC 堆与软件 WebRender 的渲染缓存；界面操作期间到期时记为待补发
 func (worker *Worker) minimizeMemory() {
 	worker.frameMu.Lock()
-	defer worker.frameMu.Unlock()
-	if worker.frameBoosts > 0 {
+	if worker.frameClosed {
+		worker.frameMu.Unlock()
 		return
 	}
+	if worker.frameBoosts > 0 {
+		worker.minimizePending = true
+		worker.frameMu.Unlock()
+		return
+	}
+	worker.minimizePending = false
+	worker.frameMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := worker.chromeEvaluate(ctx, "Services.obs.notifyObservers(null, 'memory-pressure', 'heap-minimize')"); err != nil {
@@ -298,12 +363,18 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 	}
 	worker.frameMu.Lock()
 	defer worker.frameMu.Unlock()
+	if worker.frameClosed {
+		return func() {}, nil
+	}
 	if worker.frameBoosts == 0 {
 		if _, err := worker.chromeEvaluate(ctx, "Services.prefs.setIntPref('gfx.display.frame-rate-divisor', 1); gBrowser.selectedBrowser.renderLayers = true"); err != nil {
 			return nil, fmt.Errorf("提高 Camoufox 刷新帧率: %w", err)
 		}
 		if worker.idle != nil {
 			worker.idle.Stop()
+		}
+		if worker.settle != nil && worker.settle.Stop() {
+			worker.minimizePending = true
 		}
 	}
 	worker.frameBoosts++
@@ -313,13 +384,20 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 			worker.frameMu.Lock()
 			defer worker.frameMu.Unlock()
 			worker.frameBoosts--
-			if worker.frameBoosts > 0 {
+			if worker.frameBoosts > 0 || worker.frameClosed {
 				return
 			}
 			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if _, err := worker.chromeEvaluate(restoreCtx, idleRenderingExpression); err != nil {
+			if _, err := worker.chromeEvaluate(restoreCtx, worker.idleRenderingExpr()); err != nil {
 				slog.Warn("恢复 Camoufox 刷新帧率失败", "error", err)
+			}
+			if worker.minimizePending {
+				if worker.settle != nil {
+					worker.settle.Reset(readyMinimizeDelay)
+				} else {
+					worker.settle = time.AfterFunc(readyMinimizeDelay, worker.minimizeMemory)
+				}
 			}
 			if worker.idle != nil {
 				worker.idle.Reset(idleMinimizeDelay)
@@ -328,23 +406,126 @@ func (worker *Worker) boostFrames(ctx context.Context) (func(), error) {
 	}, nil
 }
 
+// unboostAfter 在 delay 后释放一次帧率提升；Worker 关闭前已排队的定时器被取消
+func (worker *Worker) unboostAfter(unboost func(), delay time.Duration) {
+	if delay <= 0 {
+		unboost()
+		return
+	}
+	worker.frameMu.Lock()
+	if worker.frameClosed {
+		worker.frameMu.Unlock()
+		return
+	}
+	if worker.unboostTimers == nil {
+		worker.unboostTimers = make(map[*time.Timer]struct{})
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		worker.frameMu.Lock()
+		delete(worker.unboostTimers, timer)
+		closed := worker.frameClosed
+		worker.frameMu.Unlock()
+		if !closed {
+			unboost()
+		}
+	})
+	worker.unboostTimers[timer] = struct{}{}
+	worker.frameMu.Unlock()
+}
+
+// stopFrameTimers 停止全部空闲回收与延迟降帧定时器，并阻止关闭后继续发送帧率恢复命令
+func (worker *Worker) stopFrameTimers() {
+	worker.frameMu.Lock()
+	worker.frameClosed = true
+	if worker.idle != nil {
+		worker.idle.Stop()
+	}
+	if worker.settle != nil {
+		worker.settle.Stop()
+	}
+	for timer := range worker.unboostTimers {
+		timer.Stop()
+		delete(worker.unboostTimers, timer)
+	}
+	worker.frameMu.Unlock()
+}
+
 // browserWindowURL 是浏览器主窗口界面层文档的地址
 const browserWindowURL = "chrome://browser/content/browser.xhtml"
 
-// chromeEvaluate 在浏览器主窗口的界面层执行表达式
-func (worker *Worker) chromeEvaluate(ctx context.Context, expression string) (map[string]any, error) {
+// chromeContext 返回浏览器主窗口界面层的 BiDi context ID，首次查询后缓存在 Worker 上
+func (worker *Worker) chromeContext(ctx context.Context) (string, error) {
+	worker.mu.Lock()
+	cached := worker.chromeCtxID
+	worker.mu.Unlock()
+	if cached != "" {
+		return cached, nil
+	}
 	tree, err := worker.client.command(ctx, "browsingContext.getTree", map[string]any{"maxDepth": 0, "moz:scope": "chrome"})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	contexts, _ := tree["contexts"].([]any)
 	for _, item := range contexts {
 		window, _ := item.(map[string]any)
 		if window["url"] == browserWindowURL {
-			return worker.client.evaluate(ctx, window["context"].(string), expression)
+			id, _ := window["context"].(string)
+			if id != "" {
+				worker.mu.Lock()
+				worker.chromeCtxID = id
+				worker.mu.Unlock()
+				return id, nil
+			}
 		}
 	}
-	return nil, errors.New("Camoufox BiDi 没有浏览器主窗口")
+	return "", errors.New("Camoufox BiDi 没有浏览器主窗口")
+}
+
+// chromeEvaluate 在浏览器主窗口的界面层执行表达式
+func (worker *Worker) chromeEvaluate(ctx context.Context, expression string) (map[string]any, error) {
+	contextID, err := worker.chromeContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return worker.client.evaluate(ctx, contextID, expression)
+}
+
+// ensureChromeChannel 预先缓存浏览器主窗口 context 并订阅 script.message，避免在请求热路径触发跨进程会话订阅等待
+func (worker *Worker) ensureChromeChannel(ctx context.Context) (string, error) {
+	contextID, err := worker.chromeContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	worker.mu.Lock()
+	subscribed := worker.chromeSubscribed
+	worker.mu.Unlock()
+	if !subscribed {
+		// 优先仅为浏览器主窗口订阅 script.message，若引擎限制 contexts 为内容页则退回全局订阅（BiDi 规范保证去重）
+		if _, err := worker.client.command(ctx, "session.subscribe", map[string]any{
+			"events":   []string{"script.message"},
+			"contexts": []string{contextID},
+		}); err != nil {
+			if _, globalErr := worker.client.command(ctx, "session.subscribe", map[string]any{
+				"events": []string{"script.message"},
+			}); globalErr != nil {
+				return "", fmt.Errorf("订阅主窗口 script.message: %w", globalErr)
+			}
+		}
+		worker.mu.Lock()
+		worker.chromeSubscribed = true
+		worker.mu.Unlock()
+	}
+	return contextID, nil
+}
+
+// chromeCallFunction 在浏览器主窗口的界面层调用函数声明，支持传入 bidiChannelArgument 接收流式消息
+func (worker *Worker) chromeCallFunction(ctx context.Context, declaration string, arguments ...any) (map[string]any, error) {
+	contextID, err := worker.ensureChromeChannel(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return worker.client.callFunction(ctx, contextID, declaration, arguments...)
 }
 
 // selectTabExpression 选中 WebDriver BiDi context 为 %q 的标签页
@@ -438,9 +619,11 @@ func (worker *Worker) openTab(ctx context.Context) (string, error) {
 
 // closeBrowser 关闭未完成启动的 Camoufox，保留账户缓存锁
 func (worker *Worker) closeBrowser() error {
+	worker.stopChromeStreamBridge()
 	_ = worker.connection.Close()
 	err := worker.process.Close()
 	worker.connection, worker.client, worker.process = nil, nil, nil
+	worker.chromeCtxID, worker.chromeSubscribed, worker.chromeBridgeReady, worker.chromeBridgeChID = "", false, false, ""
 	return err
 }
 
@@ -454,17 +637,24 @@ func (worker *Worker) abort() error {
 		return nil
 	}
 	worker.closed = true
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		stopExtraTabTimer(tab)
+	}
 	worker.syncReadyPages()
 	connection := worker.connection
 	process := worker.process
 	worker.mu.Unlock()
+	worker.stopFrameTimers()
+	worker.stopChromeStreamBridge()
 	if connection != nil {
 		_ = connection.Close()
 	}
-	if err := process.Close(); err != nil {
-		return err
+	closeErr := process.Close()
+	if process == nil || process.terminated() {
+		closeErr = errors.Join(closeErr, releaseAccountCache(worker.cacheLock))
 	}
-	return releaseAccountCache(worker.cacheLock)
+	return closeErr
 }
 
 // PageCatalog 返回当前页面载入时 GetLoggingContext、GetAiStudioBenefitTier 与 ListModels 的响应正文
@@ -498,11 +688,14 @@ func (worker *Worker) Reload(ctx context.Context) error {
 		return err
 	}
 	defer unboost()
+	if err := worker.grantInteractionPermissions(ctx, worker.currentInteractionOrigins()); err != nil {
+		return err
+	}
 	contextID, err := worker.openTab(ctx)
 	if err != nil {
 		return err
 	}
-	loaded, err := worker.openPage(ctx, options, contextID)
+	loaded, err := worker.openPage(ctx, options, contextID, true)
 	if err != nil {
 		worker.mu.Lock()
 		if worker.selected == contextID {
@@ -518,6 +711,10 @@ func (worker *Worker) Reload(ctx context.Context) error {
 func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 	worker.mu.Lock()
 	previous := worker.contextID
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		stopExtraTabTimer(tab)
+	}
 	var extra []*chatTab
 	if len(worker.chats) > 1 {
 		extra = worker.chats[1:]
@@ -525,7 +722,7 @@ func (worker *Worker) switchTab(contextID string, loaded loadedPage) error {
 	worker.reloads++
 	worker.contextID, worker.page, worker.state, worker.pageCatalog = contextID, loaded.page, loaded.state, loaded.catalog
 	worker.driveToken, worker.driveTokenAt, worker.driveDenied = loaded.driveToken, loaded.driveTokenAt, loaded.driveDenied
-	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page}}
+	worker.chats = []*chatTab{{contextID: contextID, page: loaded.page, model: fullModelName(worker.options.Model)}}
 	worker.syncReadyPages()
 	if previous != contextID || worker.selected == "" {
 		worker.selected = contextID
@@ -595,9 +792,15 @@ func (worker *Worker) finishRequest(contextID string) {
 
 // closeTab 关闭标签页
 func (worker *Worker) closeTab(contextID string) error {
+	worker.mu.Lock()
+	client := worker.client
+	worker.mu.Unlock()
+	if client == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := worker.client.command(ctx, "browsingContext.close", map[string]any{"context": contextID}); err != nil {
+	if _, err := client.command(ctx, "browsingContext.close", map[string]any{"context": contextID}); err != nil {
 		return fmt.Errorf("关闭标签页: %w", err)
 	}
 	return nil
@@ -682,11 +885,15 @@ func (worker *Worker) Close() error {
 	if closed {
 		return nil
 	}
-	if err := worker.shutdown(); err != nil {
+	if err := worker.shutdown(true); err != nil {
 		return err
 	}
 	worker.mu.Lock()
 	worker.closed = true
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		stopExtraTabTimer(tab)
+	}
 	worker.syncReadyPages()
 	worker.mu.Unlock()
 	return nil
@@ -706,6 +913,10 @@ func (worker *Worker) Retire() {
 		return
 	}
 	worker.closed = true
+	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		stopExtraTabTimer(tab)
+	}
 	worker.syncReadyPages()
 	worker.mu.Unlock()
 	directory := worker.options.CacheDirectory
@@ -713,7 +924,7 @@ func (worker *Worker) Retire() {
 		retiringCaches.Store(directory, struct{}{})
 	}
 	retiring.Go(func() {
-		if err := worker.shutdown(); err != nil {
+		if err := worker.shutdown(false); err != nil {
 			slog.Warn("Camoufox Worker 后台关闭失败", "error", err)
 		}
 		retiringCaches.Delete(directory)
@@ -725,8 +936,8 @@ func WaitRetired() {
 	retiring.Wait()
 }
 
-// shutdown 把各标签页导航到空白页，等页面卸载时的上报发出后结束 BiDi session、关闭浏览器并释放账户缓存
-func (worker *Worker) shutdown() error {
+// shutdown 把各标签页导航到空白页，等页面卸载时的上报发出后结束 BiDi session、关闭浏览器并释放账户缓存；graceful 为 true（服务停机 Close）时经 browser.close 正常退出并回写精简持久状态，为 false（运行期故障重建 Retire）时按基线 3 秒上限快速退出不等待额外落盘
+func (worker *Worker) shutdown(graceful bool) error {
 	worker.mu.Lock()
 	client := worker.client
 	connection := worker.connection
@@ -734,6 +945,8 @@ func (worker *Worker) shutdown() error {
 	contexts := make([]string, 0, len(worker.chats)+len(worker.tabs))
 	seen := make(map[string]struct{}, len(worker.chats)+len(worker.tabs))
 	for _, tab := range worker.chats {
+		stopIdlePrepare(tab)
+		stopExtraTabTimer(tab)
 		contexts = append(contexts, tab.contextID)
 		seen[tab.contextID] = struct{}{}
 	}
@@ -743,26 +956,49 @@ func (worker *Worker) shutdown() error {
 		}
 	}
 	worker.mu.Unlock()
-	if worker.idle != nil {
-		worker.idle.Stop()
-		worker.settle.Stop()
-	}
+	worker.stopFrameTimers()
+	worker.stopChromeStreamBridge()
+	exitedCleanly := false
 	if client != nil && connection != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		limit := 3 * time.Second
+		if graceful {
+			limit = 6 * time.Second
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), limit)
 		for _, contextID := range contexts {
 			_, _ = client.command(closeCtx, "browsingContext.navigate", map[string]any{"context": contextID, "url": "about:blank", "wait": "complete"})
 		}
 		if len(contexts) > 0 {
 			_ = waitContext(closeCtx, pageUnloadDelay)
 		}
-		_, _ = client.command(closeCtx, "session.end", map[string]any{})
+		if graceful {
+			// 通过 BiDi browser.close 正常关闭浏览器，促使 Firefox 落盘 SiteSecurityServiceState.bin 与 SQLite 站点存储
+			graceCtx, cancelGrace := context.WithTimeout(closeCtx, 2500*time.Millisecond)
+			_, _ = client.command(graceCtx, "browser.close", map[string]any{})
+			if process != nil {
+				select {
+				case <-process.done:
+					exitedCleanly = true
+				case <-graceCtx.Done():
+				}
+			}
+			cancelGrace()
+		}
+		if !exitedCleanly {
+			_, _ = client.command(closeCtx, "session.end", map[string]any{})
+		}
 		cancel()
 		_ = connection.Close()
 	}
-	if err := process.Close(); err != nil {
-		return err
+	if exitedCleanly {
+		process.markCleanShutdown()
 	}
-	return releaseAccountCache(worker.cacheLock)
+	closeErr := process.Close()
+	// 浏览器进程树已确认终结时即使删除临时 profile 或收尾返回错误，也必须释放账户缓存锁，防止新建 Worker 永久等待超时
+	if process == nil || process.terminated() {
+		closeErr = errors.Join(closeErr, releaseAccountCache(worker.cacheLock))
+	}
+	return closeErr
 }
 
 // parallel 同时执行各函数并合并它们的错误
@@ -776,13 +1012,276 @@ func parallel(functions ...func() error) error {
 	return errors.Join(errs...)
 }
 
-// restoreCookies 按 storage state 的顺序写入 Cookie 并记下各 Cookie 的序号
+// cookieInteractionOrigins 提取恢复 Cookie 涉及的站点与官网 origin，过滤 IP 字面量与无效主机名
+func cookieInteractionOrigins(cookies []storageCookie) []string {
+	origins := make([]string, 0, len(cookies)+1)
+	seen := make(map[string]struct{}, len(cookies)+1)
+	addHost := func(raw string) {
+		host := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if host == "" || strings.ContainsAny(host, " \t\r\n/:@") {
+			return
+		}
+		if net.ParseIP(strings.Trim(host, "[]")) != nil {
+			return
+		}
+		origin := "https://" + host
+		if _, ok := seen[origin]; ok {
+			return
+		}
+		seen[origin] = struct{}{}
+		origins = append(origins, origin)
+	}
+	seen[aiStudioOrigin] = struct{}{}
+	origins = append(origins, aiStudioOrigin)
+	for _, cookie := range cookies {
+		addHost(cookie.Domain)
+		if cookie.PartitionKey != "" {
+			if strings.HasPrefix(cookie.PartitionKey, "(") && strings.HasSuffix(cookie.PartitionKey, ")") {
+				parts := strings.Split(cookie.PartitionKey[1:len(cookie.PartitionKey)-1], ",")
+				if len(parts) >= 2 && (parts[0] == "http" || parts[0] == "https") {
+					addHost(parts[1])
+				}
+			} else if parsed, err := url.Parse(cookie.PartitionKey); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+				addHost(parsed.Hostname())
+			}
+		}
+	}
+	return origins
+}
+
+// recordInteractionOrigins 将 origin 合并保存到 Worker 的交互权限列表
+func (worker *Worker) recordInteractionOrigins(origins []string) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	seen := make(map[string]struct{}, len(worker.interactionOrigins)+len(origins))
+	for _, existing := range worker.interactionOrigins {
+		seen[existing] = struct{}{}
+	}
+	for _, origin := range origins {
+		if origin == "" {
+			continue
+		}
+		if _, ok := seen[origin]; ok {
+			continue
+		}
+		seen[origin] = struct{}{}
+		worker.interactionOrigins = append(worker.interactionOrigins, origin)
+	}
+}
+
+// currentInteractionOrigins 返回 Worker 已记录的交互权限 origin 副本，至少包含官网 origin
+func (worker *Worker) currentInteractionOrigins() []string {
+	worker.mu.Lock()
+	origins := append([]string(nil), worker.interactionOrigins...)
+	worker.mu.Unlock()
+	if len(origins) == 0 {
+		return []string{aiStudioOrigin}
+	}
+	return origins
+}
+
+// grantInteractionPermissionsBodyJS 是为给定来源列表与运行期全部 Cookie 站点写入 storageAccessAPI 交互权限的主窗口脚本片段，由 grantInteractionPermissions 与 installCookiesChrome 共用
+const grantInteractionPermissionsBodyJS = `
+  const expire = Date.now() + Services.prefs.getIntPref("privacy.userInteraction.expiration", 3888000) * 1000;
+  const seen = new Set();
+  const grant = origin => {
+    if (!origin) return;
+    let principal;
+    try {
+      principal = Services.scriptSecurityManager.createContentPrincipalFromOrigin(origin);
+    } catch {
+      return;
+    }
+    let base;
+    try {
+      base = principal.baseDomain;
+    } catch {
+      base = principal.asciiHost;
+    }
+    if (!base || seen.has(base)) return;
+    seen.add(base);
+    Services.perms.addFromPrincipal(principal, "storageAccessAPI", Ci.nsIPermissionManager.ALLOW_ACTION, Ci.nsIPermissionManager.EXPIRE_TIME, expire);
+  };
+  for (const origin of %s) grant(origin);
+  try {
+    for (const c of Services.cookies.cookies) {
+      if (c.rawHost) grant("https://" + c.rawHost);
+      const pk = c.originAttributes?.partitionKey || "";
+      if (pk.startsWith("(") && pk.endsWith(")")) {
+        const parts = pk.slice(1, -1).split(",");
+        if (parts.length >= 2 && (parts[0] === "http" || parts[0] === "https") && parts[1]) {
+          grant(parts[0] + "://" + parts[1]);
+        }
+      }
+    }
+  } catch {}`
+
+// grantInteractionPermissions 为已恢复及运行期当前持有的全部 Cookie 站点按 baseDomain 写入真实 Firefox 的 storageAccessAPI 用户交互权限，有效期沿用 privacy.userInteraction.expiration
+func (worker *Worker) grantInteractionPermissions(ctx context.Context, origins []string) error {
+	if len(origins) == 0 {
+		origins = []string{aiStudioOrigin}
+	}
+	encoded, err := json.Marshal(origins)
+	if err != nil {
+		return err
+	}
+	expression := "(() => {" + fmt.Sprintf(grantInteractionPermissionsBodyJS, encoded) + "\n})()"
+	if _, err := worker.chromeEvaluate(ctx, expression); err != nil {
+		return fmt.Errorf("写入 Firefox 站点交互权限: %w", err)
+	}
+	return nil
+}
+
+// chromeCookiePayload 是经主窗口 Services.cookies.add 批量写入的单条 Cookie
+type chromeCookiePayload struct {
+	Name         string `json:"name"`
+	Value        string `json:"value"`
+	Domain       string `json:"domain"`
+	Path         string `json:"path"`
+	Expiry       *int64 `json:"expiry"`
+	HTTPOnly     bool   `json:"httpOnly"`
+	Secure       bool   `json:"secure"`
+	SameSite     string `json:"sameSite"`
+	SourceOrigin string `json:"sourceOrigin"`
+}
+
+// installCookiesChrome 在浏览器主窗口一次 XPCOM 调用中按 storage state 顺序批量写入 Cookie 并写入对应站点的 storageAccessAPI 交互权限，不触发 WebDriver BiDi storage/network 模块加载
+func (worker *Worker) installCookiesChrome(ctx context.Context, cookies []storageCookie, origins []string) error {
+	if len(origins) == 0 {
+		origins = []string{aiStudioOrigin}
+	}
+	items := make([]chromeCookiePayload, 0, len(cookies))
+	for _, item := range cookies {
+		var expiry *int64
+		if item.Expires > 0 {
+			v := int64(math.Floor(item.Expires))
+			expiry = &v
+		}
+		sameSite := strings.ToLower(item.SameSite)
+		if sameSite != "strict" && sameSite != "lax" && !(sameSite == "none" && item.Secure) {
+			sameSite = ""
+		}
+		sourceOrigin := item.PartitionKey
+		if sourceOrigin != "" && !(strings.HasPrefix(sourceOrigin, "(") && strings.HasSuffix(sourceOrigin, ")")) {
+			if parsed, err := url.Parse(sourceOrigin); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
+				sourceOrigin = parsed.Scheme + "://" + parsed.Host
+			}
+		}
+		pathVal := item.Path
+		if pathVal == "" {
+			pathVal = "/"
+		}
+		items = append(items, chromeCookiePayload{
+			Name:         item.Name,
+			Value:        item.Value,
+			Domain:       item.Domain,
+			Path:         pathVal,
+			Expiry:       expiry,
+			HTTPOnly:     item.HTTPOnly,
+			Secure:       item.Secure,
+			SameSite:     sameSite,
+			SourceOrigin: sourceOrigin,
+		})
+	}
+	encodedCookies, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	encodedOrigins, err := json.Marshal(origins)
+	if err != nil {
+		return err
+	}
+	expression := fmt.Sprintf(`(() => {
+  const cookies = %s;
+  const skipped = [];
+  const sameSiteValue = s => {
+    if (s === "lax") return Ci.nsICookie.SAMESITE_LAX;
+    if (s === "strict") return Ci.nsICookie.SAMESITE_STRICT;
+    if (s === "none") return Ci.nsICookie.SAMESITE_NONE;
+    return Ci.nsICookie.SAMESITE_UNSET;
+  };
+  for (const c of cookies) {
+    const isSession = c.expiry === null;
+    const expiryMs = isSession ? Number.MAX_SAFE_INTEGER : Services.cookies.maybeCapExpiry(c.expiry * 1000);
+    const originAttributes = {};
+    const hasPartition = Boolean(c.sourceOrigin);
+    try {
+      if (hasPartition) {
+        if (c.sourceOrigin.startsWith("(") && c.sourceOrigin.endsWith(")")) {
+          originAttributes.partitionKey = c.sourceOrigin;
+        } else {
+          originAttributes.partitionKey = ChromeUtils.getPartitionKeyFromURL(c.sourceOrigin, "", false);
+        }
+      }
+      const isPartitioned = (originAttributes.partitionKey?.length || 0) > 0 && !!c.secure;
+      const schemeType = c.secure ? Ci.nsICookie.SCHEME_HTTPS : Ci.nsICookie.SCHEME_HTTP;
+      const cv = Services.cookies.add(
+        c.domain,
+        c.path || "/",
+        c.name,
+        c.value,
+        !!c.secure,
+        !!c.httpOnly,
+        isSession,
+        expiryMs,
+        originAttributes,
+        sameSiteValue(c.sameSite),
+        schemeType,
+        isPartitioned
+      );
+      if (cv.result !== Ci.nsICookieValidation.eOK) {
+        throw new Error("写入 Cookie " + c.name + ": " + cv.errorString);
+      }
+    } catch (err) {
+      if (hasPartition) {
+        skipped.push({ name: c.name, domain: c.domain, partitionKey: c.sourceOrigin, error: String(err) });
+        continue;
+      }
+      throw err;
+    }
+  }`+grantInteractionPermissionsBodyJS+`
+  return JSON.stringify(skipped);
+})()`, encodedCookies, encodedOrigins)
+	res, err := worker.chromeEvaluate(ctx, expression)
+	if err != nil {
+		return fmt.Errorf("写入 Cookie 与站点交互权限: %w", err)
+	}
+	if raw, ok := res["value"].(string); ok && raw != "" && raw != "[]" {
+		var skipped []struct {
+			Name         string `json:"name"`
+			Domain       string `json:"domain"`
+			PartitionKey string `json:"partitionKey"`
+			Error        string `json:"error"`
+		}
+		if json.Unmarshal([]byte(raw), &skipped) == nil {
+			for _, s := range skipped {
+				slog.Warn("跳过无法恢复的分区 Cookie", "name", s.Name, "domain", s.Domain, "partition_key", s.PartitionKey, "error", s.Error)
+			}
+		}
+	}
+	return nil
+}
+
+// applyCookies 按顺序写入 Cookie 并记录与写入对应站点的 Firefox 交互权限，供启动恢复与运行期 SetCookies 共用
+func (worker *Worker) applyCookies(ctx context.Context, client *bidiClient, useChrome bool, cookies []storageCookie) error {
+	origins := cookieInteractionOrigins(cookies)
+	worker.recordInteractionOrigins(origins)
+	if useChrome {
+		return worker.installCookiesChrome(ctx, cookies, origins)
+	}
+	if err := client.installCookies(ctx, cookies); err != nil {
+		return err
+	}
+	return worker.grantInteractionPermissions(ctx, origins)
+}
+
+// restoreCookies 按 storage state 的顺序写入 Cookie，记下各 Cookie 的序号并写入对应站点的 Firefox 交互权限
 func (worker *Worker) restoreCookies(ctx context.Context, cookies []storageCookie) error {
 	worker.cookieOrder = make(map[cookieKey]int, len(cookies))
 	for index, cookie := range cookies {
 		worker.cookieOrder[cookie.key()] = index
 	}
-	return worker.client.installCookies(ctx, cookies)
+	return worker.applyCookies(ctx, worker.client, chromeSystemAccess(worker.options), cookies)
 }
 
 func (worker *Worker) bootstrap(ctx context.Context, options Options, storage storageState) error {
@@ -807,13 +1306,13 @@ func (worker *Worker) bootstrap(ctx context.Context, options Options, storage st
 	); err != nil {
 		return err
 	}
-	loaded, err := worker.openPage(ctx, options, contextID)
+	loaded, err := worker.openPage(ctx, options, contextID, true)
 	if err != nil {
 		return err
 	}
 	worker.page, worker.state, worker.pageCatalog = loaded.page, loaded.state, loaded.catalog
 	worker.driveToken, worker.driveTokenAt, worker.driveDenied = loaded.driveToken, loaded.driveTokenAt, loaded.driveDenied
-	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page}}, contextID
+	worker.chats, worker.selected = []*chatTab{{contextID: contextID, page: loaded.page, model: fullModelName(options.Model)}}, contextID
 	worker.syncReadyPages()
 	return nil
 }
@@ -848,8 +1347,8 @@ type loadedPage struct {
 	driveDenied  bool
 }
 
-// openPage 在 contextID 标签页中按官网冷启动载入新对话页：preload 在官网 WAA service 首次取请求头时交出该实例，页面载入期间记下目录 RPC 响应与第一个带 x-aistudio-visit-id 的 MakerSuite 请求的公共头，等官方 WAA 程序的图片请求结束或到达上限后返回页面对象
-func (worker *Worker) openPage(ctx context.Context, options Options, contextID string) (loadedPage, error) {
+// openPage 在 contextID 标签页中按官网冷启动载入新对话页：preload 在官网 WAA service 首次取请求头时交出该实例，页面载入期间记下目录 RPC 响应与第一个带 x-aistudio-visit-id 的 MakerSuite 请求的公共头，等官方 WAA 程序的图片请求结束或到达上限后返回页面对象；holdsInput 表示调用方已持有 inputMu 且目标标签页处于选中状态
+func (worker *Worker) openPage(ctx context.Context, options Options, contextID string, holdsInput bool) (loadedPage, error) {
 	client := worker.client
 	serviceChannel := rand.Text()
 	services, err := client.openChannel(serviceChannel)
@@ -859,13 +1358,20 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	defer client.closeChannel(serviceChannel)
 	client.startLoad(contextID)
 	defer client.endLoad(contextID)
+	useChromeBridge := chromeSystemAccess(options)
 	var catalogCollector, preloadScript, networkSubscription string
-	var released bool
-	// release 移除载入期间登记的响应收集器、preload 与 network 事件订阅，原请求超时或取消后仍以独立期限执行
+	var bridgeLoadActive, released bool
+	// release 移除载入期间登记的主窗口桥监听（或 BiDi 响应收集器与 network 事件订阅）以及 preload，原请求超时或取消后仍以独立期限执行
 	release := func() error {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pageReleaseTimeout)
 		defer cancel()
 		var removals []func() error
+		if bridgeLoadActive {
+			removals = append(removals, func() error {
+				_, err := worker.chromeCallFunction(releaseCtx, chromeBridgeEndLoadFunction, contextID)
+				return err
+			})
+		}
 		if catalogCollector != "" {
 			removals = append(removals, func() error {
 				if _, err := client.command(releaseCtx, "network.removeDataCollector", map[string]any{"collector": catalogCollector}); err != nil {
@@ -896,13 +1402,25 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 			_ = release()
 		}
 	}()
-	if err := parallel(
+	for _, preURL := range accountHistoryPreNavURLs(worker.profile) {
+		if _, err := client.command(ctx, "browsingContext.navigate", map[string]any{
+			"context": contextID,
+			"url":     preURL,
+			"wait":    "complete",
+		}); err != nil {
+			return loadedPage{}, fmt.Errorf("初始化标签页历史深度: %w", err)
+		}
+	}
+	setupTasks := []func() error{
 		func() error {
 			if _, err := client.command(ctx, "session.subscribe", map[string]any{
 				"events":   []string{"browsingContext.navigationStarted", "script.message"},
 				"contexts": []string{contextID},
 			}); err != nil {
 				return err
+			}
+			if useChromeBridge {
+				return nil
 			}
 			subscription, err := client.command(ctx, "session.subscribe", map[string]any{
 				"events":   []string{"network.beforeRequestSent", "network.responseCompleted", "network.fetchError"},
@@ -912,18 +1430,6 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 				return err
 			}
 			networkSubscription, _ = subscription["subscription"].(string)
-			return nil
-		},
-		func() error {
-			collector, err := client.command(ctx, "network.addDataCollector", map[string]any{
-				"dataTypes":          []string{"response"},
-				"maxEncodedDataSize": collectedBodyLimit,
-				"contexts":           []string{contextID},
-			})
-			if err != nil {
-				return fmt.Errorf("安装页面目录响应收集: %w", err)
-			}
-			catalogCollector, _ = collector["collector"].(string)
 			return nil
 		},
 		func() error {
@@ -940,7 +1446,33 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 			preloadScript, _ = preload["script"].(string)
 			return nil
 		},
-	); err != nil {
+	}
+	if useChromeBridge {
+		setupTasks = append(setupTasks, func() error {
+			if err := worker.ensureChromeStreamBridge(ctx); err != nil {
+				return err
+			}
+			if _, err := worker.chromeCallFunction(ctx, chromeBridgeStartLoadFunction, contextID); err != nil {
+				return fmt.Errorf("开启页面载入桥监听: %w", err)
+			}
+			bridgeLoadActive = true
+			return nil
+		})
+	} else {
+		setupTasks = append(setupTasks, func() error {
+			collector, err := client.command(ctx, "network.addDataCollector", map[string]any{
+				"dataTypes":          []string{"response"},
+				"maxEncodedDataSize": collectedBodyLimit,
+				"contexts":           []string{contextID},
+			})
+			if err != nil {
+				return fmt.Errorf("安装页面目录响应收集: %w", err)
+			}
+			catalogCollector, _ = collector["collector"].(string)
+			return nil
+		})
+	}
+	if err := parallel(setupTasks...); err != nil {
 		return loadedPage{}, err
 	}
 	options.reportStartup(StartupLoadingAIStudio)
@@ -995,6 +1527,7 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	}
 	if tsdtv, evalErr := client.evaluateString(ctx, contextID, pageTSDtVExpression); evalErr == nil {
 		catalog.BuildAgency = BuildAgencyFromTSDtV(tsdtv)
+		catalog.InteractionModels, catalog.InteractionBackground = InteractionModelsFromTSDtV(tsdtv)
 	}
 	options.reportStartup(StartupLocatingWAA)
 	serviceCtx, cancelService := context.WithTimeout(ctx, 30*time.Second)
@@ -1020,8 +1553,22 @@ func (worker *Worker) openPage(ctx context.Context, options Options, contextID s
 	if err := release(); err != nil {
 		return loadedPage{}, err
 	}
-	if _, err := dismissKnownOverlays(ctx, client, contextID); err != nil {
+	if selectors, err := findKnownOverlays(ctx, client, contextID); err != nil {
 		return loadedPage{}, err
+	} else if len(selectors) > 0 {
+		if !holdsInput {
+			worker.lockInput()
+			err = worker.selectTab(ctx, contextID)
+			if err == nil {
+				_, err = dismissKnownOverlays(ctx, client, contextID)
+			}
+			worker.inputMu.Unlock()
+			if err != nil {
+				return loadedPage{}, err
+			}
+		} else if _, err := dismissKnownOverlays(ctx, client, contextID); err != nil {
+			return loadedPage{}, err
+		}
 	}
 	page, err := client.callFunctionHandle(ctx, contextID, pageObjectFunction, pageHandle(service))
 	if err != nil {

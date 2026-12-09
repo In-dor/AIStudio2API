@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"reflect"
 	"slices"
 	"sort"
@@ -266,30 +267,73 @@ func (t *WorkerProtectedTransport) doPreparedWithHash(
 		if prepared.Proof != "" {
 			reportRequestPhase(ctx, RequestPhaseSendingUpstream)
 		}
+		var (
+			callMu   sync.Mutex
+			settle   func(string, bool)
+			sendDone bool
+		)
+		counted := countedUpstreamMethod(rpc.Method) && selection.Method != "countTokens"
+		markSent := func() {
+			if !counted {
+				return
+			}
+			callMu.Lock()
+			if sendDone || settle != nil {
+				callMu.Unlock()
+				return
+			}
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			callMu.Unlock()
+		}
+		if counted {
+			attemptCtx = camoufoxnative.WithProtectedSent(attemptCtx, markSent)
+			attemptCtx = httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{WroteHeaders: markSent})
+		}
 		response, err = worker.SendProtected(attemptCtx, ProtectedRequest{
 			URL: preparedRPC.URL, Headers: headers, Body: preparedRPC.Body, ProofAt: preparedRPC.ProofAt, Prompt: prompt, PromptHash: promptHash, PagePrompt: prepared.PagePrompt, Proof: prepared.Proof,
 		})
-		if err == nil {
-			break
-		}
-		if !retried && prepared.Proof == "" && errors.Is(err, camoufoxnative.ErrFunctionTabUnavailable) {
+		if err != nil && !retried && prepared.Proof == "" && errors.Is(err, camoufoxnative.ErrFunctionTabUnavailable) {
+			callMu.Lock()
+			sendDone = true
+			callMu.Unlock()
 			continue
 		}
-		return nil, err
-	}
-	saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{})}
-	go func() {
-		defer close(saving.done)
-		browserState, err := worker.BrowserStorageState(ctx)
+		callMu.Lock()
+		if err == nil && counted && settle == nil {
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+		}
+		sendDone = true
+		callSettle := settle
+		callMu.Unlock()
 		if err != nil {
-			saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
-			return
+			settleUpstreamCall(callSettle, err)
+			return nil, err
 		}
-		if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
-			saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
+		if response.StatusCode != http.StatusOK && callSettle != nil {
+			callSettle("failed", response.StatusCode == http.StatusTooManyRequests)
+		} else if callSettle != nil {
+			var finishOnce sync.Once
+			response.finishCall = func(callErr error) {
+				finishOnce.Do(func() { settleUpstreamCall(callSettle, callErr) })
+			}
 		}
-	}()
-	response.Body = saving
+		break
+	}
+	if response.StatusCode != http.StatusUnauthorized {
+		saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
+		go func() {
+			defer close(saving.done)
+			browserState, err := worker.BrowserStorageState(ctx)
+			if err != nil {
+				saving.err = fmt.Errorf("导出浏览器 Cookie: %w", err)
+				return
+			}
+			if err := lease.ReplaceCookies(browserState.Cookies); err != nil {
+				saving.err = fmt.Errorf("保存浏览器 Cookie: %w", err)
+			}
+		}()
+		response.Body = saving
+	}
 	reportRequestPhase(ctx, RequestPhaseStreaming)
 	return response, nil
 }
@@ -297,13 +341,22 @@ func (t *WorkerProtectedTransport) doPreparedWithHash(
 // cookieSavingBody 是在后台写回响应 Cookie 的上游正文，关闭时等待写回完成并返回其错误
 type cookieSavingBody struct {
 	io.ReadCloser
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	err    error
+	ctx    context.Context
+	finish func(error)
 }
 
 // Close 关闭上游正文并返回 Cookie 写回的结果
 func (body *cookieSavingBody) Close() error {
 	closeErr := body.ReadCloser.Close()
+	if body.finish != nil {
+		if body.ctx != nil && body.ctx.Err() != nil {
+			body.finish(body.ctx.Err())
+		} else {
+			body.finish(closeErr)
+		}
+	}
 	<-body.done
 	return errors.Join(closeErr, body.err)
 }
@@ -819,8 +872,13 @@ func (l *AccountLease) InteractionRoute(modelID string) InteractionRouting {
 	return l.routeFor(interactionRouting(model, GenerationDefaults{}, l.Channel()))
 }
 
-// DefinitiveAuthenticationFailure 判断上游是否明确要求重新认证
+// DefinitiveAuthenticationFailure 判断上游是否明确要求重新认证，合并错误中任一子错误满足即返回 true
 func DefinitiveAuthenticationFailure(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if joined, ok := cur.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), DefinitiveAuthenticationFailure)
+		}
+	}
 	if errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
 		return true
 	}

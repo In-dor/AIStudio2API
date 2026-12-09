@@ -3,6 +3,7 @@ package aistudio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
@@ -352,5 +353,139 @@ func TestDropUnsupportedAssistantMediaWithSanitizeThoughtSignatures(t *testing.T
 	}
 	if !reflect.DeepEqual(count.Contents, want) {
 		t.Fatalf("end-to-end CountTokens.Contents = %+v, want %+v", count.Contents, want)
+	}
+}
+
+type captureProtectedTransport struct {
+	method string
+	body   []byte
+	err    error
+}
+
+func (c *captureProtectedTransport) DoProtected(_ context.Context, _ GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
+	c.method = rpc.Method
+	c.body = append([]byte(nil), rpc.Body...)
+	return nil, c.err
+}
+
+// TestInteractionRouteIgnoreThoughtSignatureToggle 验证 v0.3.18+ Interaction 模型路由受 IGNORE_THOUGHT_SIGNATURE 控制：
+// 1. SetIgnoreThoughtSignature(true)（默认）时，跳过历史模型轮思考签名恢复，并在多函数调用前注入单条 skip_thought_signature_validator；
+// 2. 运行中动态切换 SetIgnoreThoughtSignature(false) 后，即时激活历史思考签名恢复，上游收到原历史签名且不注入 skip_thought_signature_validator。
+func TestInteractionRouteIgnoreThoughtSignatureToggle(t *testing.T) {
+	raw, err := json.Marshal([]any{[]any{listModelRowWithField79("gemini-4-hydrogen", []any{nil, nil, nil, 2})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := parseModelCatalog(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := catalog.entries["gemini-4-hydrogen"].model
+
+	sentinel := errors.New("stop-after-capture")
+	protected := &captureProtectedTransport{err: sentinel}
+	acc := &Account{
+		ID:      "acc-interaction-sig",
+		Config:  AccountConfig{Enabled: true},
+		State:   AccountReady,
+		Models:  []Model{model},
+		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+	}
+	pool := NewAccountPool([]*Account{acc}, 2)
+	client := NewClient(ClientOptions{Protected: protected})
+	client.setModelCatalog(acc.ID, catalog)
+	service := NewPooledService(pool, client)
+
+	userTurn := Content{Role: RoleUser, Parts: []Part{{Text: "Check weather in Tokyo and Osaka."}}}
+	call1 := &FunctionCall{ID: "call_1", Name: "get_weather", Arguments: json.RawMessage(`{"city":"Tokyo"}`)}
+	call2 := &FunctionCall{ID: "call_2", Name: "get_weather", Arguments: json.RawMessage(`{"city":"Osaka"}`)}
+	const realHistorySig = "real-history-sig-v18"
+
+	// 预先在进程历史中保存首轮模型回复的真实思考签名
+	userLinks := turnLinks([]Content{userTurn})
+	client.turns.store("", userLinks[0], modelTurn{
+		parts: []Part{
+			{Thought: true, Text: "Checking both cities", ThoughtSignature: realHistorySig},
+			{FunctionCall: &FunctionCall{Name: call1.Name, Arguments: call1.Arguments}, ThoughtSignature: realHistorySig},
+			{FunctionCall: &FunctionCall{Name: call2.Name, Arguments: call2.Arguments}},
+		},
+	})
+
+	req := GenerateRequest{
+		Model: "gemini-4-hydrogen",
+		Contents: []Content{
+			userTurn,
+			{
+				Role: RoleAssistant,
+				Parts: []Part{
+					{FunctionCall: call1},
+					{FunctionCall: call2},
+				},
+			},
+			{
+				Role: RoleTool,
+				Parts: []Part{
+					{FunctionResult: &FunctionResult{ID: "call_1", Name: "get_weather", Content: json.RawMessage(`{"temp":22}`)}},
+					{FunctionResult: &FunctionResult{ID: "call_2", Name: "get_weather", Content: json.RawMessage(`{"temp":25}`)}},
+				},
+			},
+		},
+		Tools: Tools{
+			Functions: []FunctionDeclaration{
+				{Name: "get_weather", Description: "Get weather", Parameters: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`)},
+			},
+		},
+	}
+
+	// 1. 默认开启忽略思考签名（SetIgnoreThoughtSignature(true)）：跳过历史签名恢复，仅注入 1 条 skip_thought_signature_validator
+	service.SetIgnoreThoughtSignature(true)
+	_, err = service.Generate(context.Background(), req)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error after capture, got %v", err)
+	}
+	if protected.method != "CreateInteractionStream" {
+		t.Fatalf("method = %q, want CreateInteractionStream", protected.method)
+	}
+	if strings.Contains(string(protected.body), realHistorySig) {
+		t.Fatalf("expected historical signature %q NOT to be restored when ignore=true, body=%s", realHistorySig, protected.body)
+	}
+	var wireTrue []any
+	if err := json.Unmarshal(protected.body, &wireTrue); err != nil {
+		t.Fatalf("unmarshal wireTrue: %v", err)
+	}
+	stepsTrue := wireTrue[3].([]any)[26].([]any)[0].([]any)
+	thoughtCountTrue := 0
+	for _, rawStep := range stepsTrue {
+		if step, ok := rawStep.([]any); ok && len(step) >= 3 && step[2] != nil {
+			thoughtCountTrue++
+		}
+	}
+	if thoughtCountTrue != 1 {
+		t.Fatalf("expected strictly 1 thought step when ignore=true, got %d: %s", thoughtCountTrue, protected.body)
+	}
+	if !reflect.DeepEqual(stepsTrue[1], []any{nil, nil, []any{"skip_thought_signature_validator"}}) {
+		t.Fatalf("expected skip_thought_signature_validator thought step when ignore=true, got %v", stepsTrue[1])
+	}
+
+	// 2. 动态关闭忽略思考签名（SetIgnoreThoughtSignature(false)）：即时恢复历史签名，且不注入 skip_thought_signature_validator
+	service.SetIgnoreThoughtSignature(false)
+	protected.method, protected.body = "", nil
+	_, err = service.Generate(context.Background(), req)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error after second capture, got %v", err)
+	}
+	if protected.method != "CreateInteractionStream" {
+		t.Fatalf("second method = %q, want CreateInteractionStream", protected.method)
+	}
+	if strings.Contains(string(protected.body), "skip_thought_signature_validator") {
+		t.Fatalf("expected NO skip_thought_signature_validator after restoring real signature, body=%s", protected.body)
+	}
+	var wireFalse []any
+	if err := json.Unmarshal(protected.body, &wireFalse); err != nil {
+		t.Fatalf("unmarshal wireFalse: %v", err)
+	}
+	stepsFalse := wireFalse[3].([]any)[26].([]any)[0].([]any)
+	if !reflect.DeepEqual(stepsFalse[1], []any{nil, nil, []any{realHistorySig}}) {
+		t.Fatalf("expected restored historical thought signature %q at steps[1], got %v (full body: %s)", realHistorySig, stepsFalse[1], protected.body)
 	}
 }

@@ -18,6 +18,7 @@ import {
   embeddingCode,
   filesCode,
   transcriptionCode,
+  voiceCode,
 } from './snippets'
 
 // CodeInput 是生成能力示例所需的服务地址、所选协议、语言与模型
@@ -186,6 +187,22 @@ export const capabilities: Capability[] = [
       }),
   },
   {
+    id: 'voice',
+    label: 'access.cap.voice',
+    description: 'access.cap.voiceHelp',
+    icon: 'voice',
+    endpoints: [
+      ['POST', '/v1beta/voices'],
+      ['GET', '/v1beta/voices'],
+      ['POST', '/v1beta/voices:improvePrompt'],
+    ],
+    matches: (model) =>
+      model.capabilities?.speech_metadata === true && model.capabilities?.speech_route === true,
+    protocols: [],
+    languages: () => googleOptions,
+    code: (input) => voiceCode(input.language, input),
+  },
+  {
     id: 'transcription',
     label: 'access.cap.transcription',
     description: 'access.cap.transcriptionHelp',
@@ -279,6 +296,7 @@ export const capabilities: Capability[] = [
     icon: 'live',
     endpoints: [
       ['GET', '/v1/live'],
+      ['GET', '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'],
       ['GET', '/v1/robotics/stream'],
     ],
     matches: (model) =>

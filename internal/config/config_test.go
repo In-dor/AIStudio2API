@@ -1,7 +1,9 @@
 package config
 
 import (
+	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -101,5 +103,65 @@ func TestConfigFieldsThoughtSignatureAndBuildChatProtocolRoundTrip(t *testing.T)
 	}
 	if !slices.ContainsFunc(badCfg.Invalid, func(item InvalidValue) bool { return item.Key == "BUILD_CHAT_PROTOCOL" }) {
 		t.Fatalf("expected BUILD_CHAT_PROTOCOL in Invalid, got %+v", badCfg.Invalid)
+	}
+}
+
+// TestConfigFieldsBuildChatAccountsAndThoughtSignatureRoundTrip 验证 BUILD_CHAT_ACCOUNTS 与思考签名双键在 configFields 中的保存、加载往返与环境变量锁定
+func TestConfigFieldsBuildChatAccountsAndThoughtSignatureRoundTrip(t *testing.T) {
+	def := Default()
+	if def.BuildChatAccounts != "" {
+		t.Fatalf("default BuildChatAccounts=%q want empty", def.BuildChatAccounts)
+	}
+
+	path := t.TempDir() + "/.env"
+	cfg := Default()
+	cfg.BuildChatAccounts = "acc-build-1,acc-build-2"
+	cfg.IgnoreThoughtSignature = false
+	cfg.StripThoughtSignatures = false
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{"BUILD_CHAT_ACCOUNTS=acc-build-1,acc-build-2", "IGNORE_THOUGHT_SIGNATURE=false", "STRIP_THOUGHT_SIGNATURES=false"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf(".env missing %q:\n%s", want, text)
+		}
+	}
+
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if reloaded.BuildChatAccounts != "acc-build-1,acc-build-2" {
+		t.Fatalf("reloaded BuildChatAccounts=%q want acc-build-1,acc-build-2", reloaded.BuildChatAccounts)
+	}
+	if reloaded.IgnoreThoughtSignature || reloaded.StripThoughtSignatures {
+		t.Fatalf("reloaded thought sig flags ignore=%v strip=%v want both false", reloaded.IgnoreThoughtSignature, reloaded.StripThoughtSignatures)
+	}
+
+	// 环境变量覆盖 BUILD_CHAT_ACCOUNTS 且 KeepEnvironment 保持锁定
+	t.Setenv("BUILD_CHAT_ACCOUNTS", " env-build-acc ")
+	t.Setenv("STRIP_THOUGHT_SIGNATURES", "true")
+	envCfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with env failed: %v", err)
+	}
+	if envCfg.BuildChatAccounts != "env-build-acc" {
+		t.Fatalf("envCfg BuildChatAccounts=%q want env-build-acc", envCfg.BuildChatAccounts)
+	}
+	if !envCfg.IgnoreThoughtSignature || !envCfg.StripThoughtSignatures {
+		t.Fatalf("env STRIP_THOUGHT_SIGNATURES=true should sync both true, got ignore=%v strip=%v", envCfg.IgnoreThoughtSignature, envCfg.StripThoughtSignatures)
+	}
+	override := Default()
+	override.BuildChatAccounts = "other-acc"
+	override.IgnoreThoughtSignature = false
+	override.StripThoughtSignatures = false
+	kept := override.KeepEnvironment(envCfg)
+	if kept.BuildChatAccounts != "env-build-acc" || !kept.IgnoreThoughtSignature || !kept.StripThoughtSignatures {
+		t.Fatalf("KeepEnvironment failed: build_chat_accounts=%q ignore=%v strip=%v", kept.BuildChatAccounts, kept.IgnoreThoughtSignature, kept.StripThoughtSignatures)
 	}
 }

@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -81,22 +82,23 @@ func thinkingLevelCode(name string) int64 {
 // modelGenerationDefaults 从 Model 还原 Interaction 编码所需的生成默认值
 func modelGenerationDefaults(model Model) GenerationDefaults {
 	defaults := GenerationDefaults{
-		MaxOutputTokens:      model.OutputTokenLimit,
-		Temperature:          model.Temperature,
-		TopP:                 model.TopP,
-		TopK:                 model.TopK,
-		Thinking:             model.Capabilities["thinking"],
-		ThinkingBudget:       model.Capabilities["thinking_budget"],
-		ThinkingLevel:        model.Capabilities["thinking_level"],
-		DefaultThinkingLevel: 2,
-		ImageRoute:           model.Capabilities["image_route"],
-		OutputResolution:     model.Capabilities["output_resolution"],
-		EnhancedCivicAnswers: model.Capabilities["capability_code_18"],
-		InteractionStream:    model.Capabilities["interaction_stream"],
-		InteractionTask:      model.Capabilities["interaction_task"],
-		InteractionAgent:     model.Capabilities["interaction_agent"],
-		InteractionModel:     model.Capabilities["interaction_model"],
-		VideoOutput:          model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"],
+		MaxOutputTokens:          model.OutputTokenLimit,
+		MaxOutputTokensSupported: model.Capabilities["capability_code_64"],
+		Temperature:              model.Temperature,
+		TopP:                     model.TopP,
+		TopK:                     model.TopK,
+		Thinking:                 model.Capabilities["thinking"],
+		ThinkingBudget:           model.Capabilities["thinking_budget"],
+		ThinkingLevel:            model.Capabilities["thinking_level"],
+		DefaultThinkingLevel:     2,
+		ImageRoute:               model.Capabilities["image_route"],
+		OutputResolution:         model.Capabilities["output_resolution"],
+		EnhancedCivicAnswers:     model.Capabilities["capability_code_18"],
+		InteractionStream:        model.Capabilities["interaction_stream"],
+		InteractionTask:          model.Capabilities["interaction_task"],
+		InteractionAgent:         model.Capabilities["interaction_agent"],
+		InteractionModel:         model.Capabilities["interaction_model"],
+		VideoOutput:              model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"],
 	}
 	if code := thinkingLevelCode(model.DefaultThinkingLevel); code > 0 {
 		defaults.DefaultThinkingLevel = code
@@ -180,7 +182,7 @@ func encodeInteractionRequest(request GenerateRequest, model Model, defaults Gen
 	return body, proofAt, binding, nil
 }
 
-// encodeModelInteraction 编码 field 79 kind == 2 模型目标的 Interaction 正文（写入 field 18，保留多轮历史，仅视频输出聊天模型发送 field 54 与 config[24]）
+// encodeModelInteraction 编码 field 79 kind == 2 模型目标的 Interaction 正文（写入 field 18，保留多轮历史；文本响应格式与视频输出聊天模型的视频格式写入 field 54，仅视频输出聊天模型写入 config[24]）
 func encodeModelInteraction(request GenerateRequest, model Model, defaults GenerationDefaults) ([]any, []Content, error) {
 	if request.AgentConfig != nil {
 		return nil, nil, fmt.Errorf("模型 %s 不接受 agent_config", request.Model)
@@ -202,17 +204,17 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if err != nil {
 		return nil, nil, err
 	}
+	if requested := request.Config.MaxOutputTokens; requested != nil && *requested <= 0 {
+		return nil, nil, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *requested, defaults.MaxOutputTokens)
+	}
 	var maxOutput int64
-	if defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil {
+	if defaults.MaxOutputTokensSupported && (defaults.MaxOutputTokens > 0 || request.Config.MaxOutputTokens != nil) {
 		maxOutput = defaults.MaxOutputTokens
 		if request.Config.MaxOutputTokens != nil {
 			maxOutput = *request.Config.MaxOutputTokens
 		}
 		if defaults.MaxOutputTokens > 0 && maxOutput > defaults.MaxOutputTokens {
 			maxOutput = defaults.MaxOutputTokens
-		}
-		if maxOutput <= 0 {
-			return nil, nil, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", maxOutput, defaults.MaxOutputTokens)
 		}
 	}
 	isVideo := defaults.VideoOutput || defaults.VideoResolution != "" || (model.Capabilities["secondary_capability_code_14"] && model.Capabilities["chat_model"])
@@ -254,18 +256,30 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	if maxOutput > 0 {
 		config[7] = maxOutput
 	}
-	if image := request.Config.ImageConfig; image != nil {
-		aspect := ""
-		if model.Capabilities["aspect_ratio"] && !isVideo {
-			aspect = strings.TrimSpace(image.AspectRatio)
+	var image ImageConfig
+	if request.Config.ImageConfig != nil {
+		image = *request.Config.ImageConfig
+	}
+	aspect := ""
+	if model.Capabilities["aspect_ratio"] && !isVideo {
+		aspect = strings.TrimSpace(image.AspectRatio)
+	}
+	resolution := ""
+	if model.Capabilities["output_resolution"] {
+		switch resolution = strings.TrimSpace(image.ImageSize); {
+		case strings.EqualFold(resolution, "auto"):
+			resolution = ""
+		case resolution == "" && !isVideo:
+			resolution = defaults.DefaultImageSize
 		}
-		resolution := ""
-		if model.Capabilities["output_resolution"] {
-			resolution = strings.TrimSpace(image.ImageSize)
-		}
-		if aspect != "" || resolution != "" {
-			config[12] = trimWireNil([]any{emptyNil(aspect), emptyNil(resolution)})
-		}
+	}
+	// ImageConfig：宽高比、分辨率与任务（放大为 1，官网 Tbi）
+	imageConfig := []any{emptyNil(aspect), emptyNil(resolution), nil, nil, nil}
+	if image.Task == "upscale" {
+		imageConfig[4] = int64(1)
+	}
+	if imageConfig = trimWireNil(imageConfig); len(imageConfig) > 0 {
+		config[12] = imageConfig
 	}
 	if isVideo && (!hasModelTurn || task != 0) {
 		config[24] = []any{}
@@ -277,14 +291,35 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 
 	system := request.System
 	responseMIME := strings.TrimSpace(request.Config.ResponseMIMEType)
+	var textFormat []any
 	if schema := request.Config.responseSchema(); len(schema) > 0 {
 		if _, err := encodeResponseSchema(schema); err != nil {
 			return nil, nil, fmt.Errorf("response schema: %w", err)
 		}
-		system = append(slices.Clone(system), describedSchema("", schema))
 		if responseMIME == "" {
 			responseMIME = "application/json"
 		}
+		schemaRaw := schema
+		if len(request.Config.ResponseSchema) > 0 {
+			schemaRaw, err = normalizeInteractionSchema(schema)
+			if err != nil {
+				return nil, nil, fmt.Errorf("response schema: %w", err)
+			}
+		}
+		if strings.EqualFold(responseMIME, "application/json") && bytes.HasPrefix(bytes.TrimSpace(schemaRaw), []byte("{")) {
+			schemaStruct, err := encodeWireStructJSON(schemaRaw)
+			if err != nil {
+				return nil, nil, fmt.Errorf("response schema: %w", err)
+			}
+			textFormat = []any{int64(1), schemaStruct}
+		} else {
+			system = append(slices.Clone(system), describedSchema("", schema))
+			if mimeCode := interactionTextMIMEType(responseMIME); mimeCode != 0 {
+				textFormat = []any{mimeCode}
+			}
+		}
+	} else if mimeCode := interactionTextMIMEType(responseMIME); mimeCode != 0 {
+		textFormat = []any{mimeCode}
 	}
 	var tools []any
 	if !isVideo && request.Tools.ToolConfig.Mode != "none" {
@@ -301,7 +336,7 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 		}
 	}
 
-	interaction := make([]any, 54)
+	interaction := make([]any, 55)
 	if text := strings.TrimSpace(SystemText(system)); text != "" {
 		interaction[6] = text
 	}
@@ -310,9 +345,6 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	}
 	if len(modalities) > 0 {
 		interaction[13] = modalities
-	}
-	if responseMIME != "" {
-		interaction[15] = responseMIME
 	}
 	if request.PreviousInteractionID != "" {
 		interaction[16] = request.PreviousInteractionID
@@ -323,13 +355,48 @@ func encodeModelInteraction(request GenerateRequest, model Model, defaults Gener
 	}
 	interaction[17] = target
 	interaction[26] = []any{steps}
-	// field 54 输出格式：官网仅对视频输出聊天模型（_.rl）且非编辑任务发送，其余模型截止到索引 26
-	if isVideo && task != interactionVideoTasks["edit"] && interactionVideoFormatNonEmpty(video) {
-		interaction[53] = []any{[]any{[]any{nil, nil, nil, video}}}
-	} else {
-		interaction = interaction[:27]
+	// field 54 ResponseFormatList：文本格式写入 field 2 (TextResponseFormat)，视频输出聊天模型（_.rl）非编辑任务写入 field 4 (VideoResponseFormat)
+	var formats []any
+	if len(textFormat) > 0 {
+		formats = append(formats, []any{nil, textFormat})
 	}
-	return interaction, binding, nil
+	if isVideo && task != interactionVideoTasks["edit"] && interactionVideoFormatNonEmpty(video) {
+		formats = append(formats, []any{nil, nil, nil, video})
+	}
+	// 图片背景按官网 fLa 写入 ImageResponseFormat field 6；只有这一种格式时为 field 55 的单个 ResponseFormat，另有其他格式时并入 field 54 的列表（官网 eLa）
+	if background, ok := imageBackgrounds[image.Background]; ok && defaults.ImageBackground && !isVideo {
+		format := []any{nil, nil, []any{nil, nil, nil, nil, nil, background}}
+		if len(formats) == 0 {
+			interaction[54] = format
+		} else {
+			formats = append(formats, format)
+		}
+	}
+	if len(formats) > 0 {
+		interaction[53] = []any{formats}
+	}
+	return trimWireNil(interaction), binding, nil
+}
+
+// interactionTextMIMEType 把文本响应 MIME 映射为 TextResponseFormat.mimeType 枚举（1=APPLICATION_JSON、2=TEXT_PLAIN）
+func interactionTextMIMEType(mime string) int64 {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "application/json":
+		return 1
+	case "text/plain":
+		return 2
+	default:
+		return 0
+	}
+}
+
+// normalizeInteractionSchema 清理 OpenAPI Schema 空值与整数写法，并复用 validationSchema 转换大写类型名与 nullable
+func normalizeInteractionSchema(raw json.RawMessage) (json.RawMessage, error) {
+	cleaned, err := cleanSchemaInput(raw, true)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(validationSchema(decodeSchemaValue(cleaned)))
 }
 
 // encodeAgentInteraction 编码 field 79 kind == 1 agent 目标的 Interaction 正文（写入 field 19）
@@ -513,7 +580,7 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 			bindingParts = append(bindingParts, carriedBinding...)
 			carried, carriedBinding = nil, nil
 		}
-		// signature 是本轮紧邻函数调用之前、只带思考签名的 Part 的签名，signed 表示本轮已写出签名步骤
+		// signature 是本轮函数调用之前待写出的思考签名，signed 表示本轮已写出签名步骤
 		signature, signed := "", false
 		for _, part := range content.Parts {
 			if part.Text == "" && part.ThoughtSignature != "" && part.InlineData == nil && part.File == nil && part.FunctionCall == nil && part.FunctionResult == nil &&
@@ -522,10 +589,11 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 				continue
 			}
 			if part.Thought {
+				if part.ThoughtSignature != "" {
+					signature = part.ThoughtSignature
+				}
 				continue
 			}
-			pending := signature
-			signature = ""
 			switch {
 			case part.VideoMetadata != nil || part.MediaProcessing != "":
 				return nil, nil, false, fmt.Errorf("Interaction 模型的 contents[%d] 不接受视频截取、采样、处理方式与处理步骤", index)
@@ -538,7 +606,8 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 			case nativeTools && part.FunctionCall != nil:
 				flushText()
 				// 函数调用历史之前写出思考步骤签名（Ww field 3 MZa field 1），本轮第一个调用没有签名时写跳过校验的占位签名
-				sig := cmp.Or(part.ThoughtSignature, part.FunctionCall.ThoughtSignature, pending)
+				sig := cmp.Or(part.ThoughtSignature, part.FunctionCall.ThoughtSignature, signature)
+				signature = ""
 				if sig == "" && !signed {
 					sig = "skip_thought_signature_validator"
 				}
@@ -636,6 +705,9 @@ func encodeInteractionSteps(contents []Content, nativeTools bool, continued bool
 				appendTextPart(model, []any{[]any{transcript}})
 				bindingParts = append(bindingParts, Part{Text: transcript})
 			case part.Text != "" && part.InlineData == nil && part.File == nil:
+				if part.ThoughtSignature != "" {
+					signature = part.ThoughtSignature
+				}
 				appendTextPart(model, []any{[]any{part.Text}})
 				bindingParts = append(bindingParts, Part{Text: part.Text})
 			case part.File != nil && strings.TrimSpace(part.File.ID) != "" && part.Text == "":
@@ -955,6 +1027,7 @@ func (c *Client) interactionEvents(ctx context.Context, request GenerateRequest,
 			}
 		}()
 		err = DecodeInteractionStream(method, observeStreamActivity(ctx, response.Body), emit)
+		response.finish(err)
 		if errors.Is(err, errStopSequenceMatched) {
 			_ = response.Body.Close()
 			if len(held) > 0 {
@@ -1793,7 +1866,7 @@ func interactionStrings(raw json.RawMessage) []string {
 	return values
 }
 
-// decodeInteractionUsage 解码 Usage：输入、输出、思考与总 token 位于索引 0、4、8、9
+// decodeInteractionUsage 解码 Usage：输入、输出、思考与总 token 位于索引 0、4、8、9，输入、缓存、输出与工具的按模态明细位于索引 1、3、5、7
 func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.RawMessage) (*Usage, error) {
 	values, err := rawArray(raw, "$usage", evidence)
 	if err != nil {
@@ -1812,6 +1885,19 @@ func decodeInteractionUsage(method string, raw json.RawMessage, evidence json.Ra
 	}
 	if usage.TotalTokens == 0 {
 		return nil, errors.New(method + " usage 缺少 total tokens")
+	}
+	details := &UsageDetails{}
+	for _, field := range []struct {
+		index  int
+		target *[]ModalityTokenCount
+	}{{1, &details.PromptTokensDetails}, {3, &details.CacheTokensDetails}, {5, &details.CandidatesTokensDetails}, {7, &details.ToolUsePromptTokensDetails}} {
+		counts, err := decodeModalityTokenCounts(rawAt(values, field.index), fmt.Sprintf("$usage[%d]", field.index), evidence)
+		if err != nil {
+			return nil, withMethod(err, method)
+		}
+		if *field.target = counts; counts != nil {
+			usage.Details = details
+		}
 	}
 	return usage, nil
 }
@@ -2022,15 +2108,19 @@ func (c *Client) generateInteractionTask(ctx context.Context, request GenerateRe
 		return nil, err
 	}
 	created, err := io.ReadAll(response.Body)
-	if closeErr := response.Body.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
+		response.finish(err)
+		_ = response.Body.Close()
 		return nil, fmt.Errorf("读取 AI Studio CreateInteraction: %w", err)
 	}
 	id, err := decodeCreateInteractionResponse(created)
 	if err != nil {
+		response.finish(err)
+		_ = response.Body.Close()
 		return nil, err
+	}
+	if closeErr := response.Body.Close(); closeErr != nil {
+		return nil, fmt.Errorf("读取 AI Studio CreateInteraction: %w", closeErr)
 	}
 	accountID := request.AccountID
 	if lease, ok := AccountLeaseFromContext(ctx); ok {

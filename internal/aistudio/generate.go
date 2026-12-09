@@ -46,8 +46,9 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if err != nil {
 		return nil, 0, err
 	}
-	if config[8] != nil && responseSchemaBeyondPlayground(request.Config, config[8].([]any)) {
+	if len(config) > 8 && config[8] != nil && responseSchemaBeyondPlayground(request.Config, config[8].([]any)) {
 		config[7], config[8] = "application/json", nil
+		config = trimWireNil(config)
 		request.System = append(slices.Clone(request.System), describedSchema("", request.Config.responseSchema()))
 	}
 	if defaults.ContinuedOutputTokens > 0 {
@@ -90,7 +91,7 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if len(request.System) > 0 {
 		wire[5] = encodeSystemInstruction(request.System)
 	}
-	if explicitTools {
+	if len(tools) > 0 {
 		wire[6] = tools
 	}
 	if defaults.ContinuedOutputTokens == 0 {
@@ -109,6 +110,9 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	if request.continuationToken != "" {
 		wire[16] = request.continuationToken
+	}
+	for len(wire) > 5 && wire[len(wire)-1] == nil {
+		wire = wire[:len(wire)-1]
 	}
 	return marshalWAAArray(wire, 5)
 }
@@ -213,16 +217,16 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 		}
 		thinkingBudget = nil
 	}
-	if config.SpeechConfig == nil || config.MaxOutputTokens != nil {
-		limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
+	limit := max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens)
+	if config.MaxOutputTokens != nil && *config.MaxOutputTokens <= 0 {
+		return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
+	}
+	if defaults.MaxOutputTokensSupported && (config.SpeechConfig == nil || config.MaxOutputTokens != nil) {
 		if limit <= 0 {
 			return settings, fmt.Errorf("模型目录缺少有效 output token limit")
 		}
 		maxOutput := limit
 		if config.MaxOutputTokens != nil {
-			if *config.MaxOutputTokens <= 0 {
-				return settings, fmt.Errorf("max output tokens %d 超出模型范围 1-%d", *config.MaxOutputTokens, limit)
-			}
 			maxOutput = min(*config.MaxOutputTokens, limit)
 		}
 		settings.maxOutput = &maxOutput
@@ -242,11 +246,21 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 	if settings.modalities, err = encodeResponseModalities(config.ResponseModalities); err != nil {
 		return settings, err
 	}
-	if image := encodeImageConfig(config.ImageConfig); image != nil {
-		settings.image = &ImageConfig{AspectRatio: strings.TrimSpace(config.ImageConfig.AspectRatio), ImageSize: strings.TrimSpace(config.ImageConfig.ImageSize)}
-	} else if defaults.OutputResolution {
-		// 可设置分辨率模型的默认输出尺寸
-		settings.image = &ImageConfig{ImageSize: "1K"}
+	var image ImageConfig
+	if config.ImageConfig != nil {
+		image = ImageConfig{AspectRatio: strings.TrimSpace(config.ImageConfig.AspectRatio), ImageSize: strings.TrimSpace(config.ImageConfig.ImageSize), Task: config.ImageConfig.Task}
+		if defaults.ImageBackground {
+			image.Background = config.ImageConfig.Background
+		}
+	}
+	switch {
+	case strings.EqualFold(image.ImageSize, "auto"):
+		image.ImageSize = ""
+	case image.ImageSize == "" && defaults.OutputResolution:
+		image.ImageSize = cmp.Or(defaults.DefaultImageSize, "1K")
+	}
+	if image != (ImageConfig{}) {
+		settings.image = &image
 	}
 	if settings.speech, err = encodeSpeechConfig(config.SpeechConfig); err != nil {
 		return settings, err
@@ -351,7 +365,7 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if settings.transcription != nil {
 		wire[31] = settings.transcription
 	}
-	return wire, nil
+	return trimWireNil(wire), nil
 }
 
 var thinkingLevelsByEffort = []int64{4, 1, 2, 3, 5}
@@ -464,23 +478,25 @@ func encodeResponseModalities(modalities []ResponseModality) ([]int64, error) {
 	}
 }
 
+// imageBackgrounds 是 ImageConfig.background 的枚举值
+var imageBackgrounds = map[string]int64{"auto": 1, "transparent": 2, "opaque": 3}
+
+// encodeImageConfig 编码 GenerationConfig field 27 的 ImageConfig：宽高比、分辨率、背景与任务（放大为 1），都为空时为 nil
 func encodeImageConfig(config *ImageConfig) []any {
 	if config == nil {
 		return nil
 	}
-	aspectRatio := strings.TrimSpace(config.AspectRatio)
-	imageSize := strings.TrimSpace(config.ImageSize)
-	if aspectRatio == "" && imageSize == "" {
+	wire := []any{emptyNil(config.AspectRatio), emptyNil(config.ImageSize), nil, nil}
+	if background, ok := imageBackgrounds[config.Background]; ok {
+		wire[2] = background
+	}
+	if config.Task == "upscale" {
+		wire[3] = int64(1)
+	}
+	if wire = trimWireNil(wire); len(wire) == 0 {
 		return nil
 	}
-	if imageSize == "" {
-		return []any{aspectRatio}
-	}
-	var aspect any
-	if aspectRatio != "" {
-		aspect = aspectRatio
-	}
-	return []any{aspect, imageSize}
+	return wire
 }
 
 func encodeSpeechConfig(config *SpeechConfig) ([]any, error) {
@@ -576,11 +592,11 @@ func mixedMediaResolution(global string, contents []Content) bool {
 // defaultSpeechVoice 是官网单说话人的默认声音
 const defaultSpeechVoice = "Zephyr"
 
-// applyModelMediaDefaults 按 EffectiveResponseModalities 设置输出模态，TTS 模型未设置声音时使用默认声音
+// applyModelMediaDefaults 按 EffectiveResponseModalities 设置输出模态，TTS 模型未设置声音时使用模型目录默认声音，目录未给出时回退默认声音
 func applyModelMediaDefaults(config GenerationConfig, model Model) GenerationConfig {
 	config.ResponseModalities = EffectiveResponseModalities(config.ResponseModalities, model)
 	if speech := config.SpeechConfig; model.Capabilities["speech_route"] && (speech == nil || strings.TrimSpace(speech.VoiceName) == "" && strings.TrimSpace(speech.Voice) == "" && len(speech.Speakers) == 0) {
-		config.SpeechConfig = &SpeechConfig{VoiceName: defaultSpeechVoice}
+		config.SpeechConfig = &SpeechConfig{VoiceName: cmp.Or(strings.TrimSpace(model.DefaultVoice), defaultSpeechVoice)}
 		if speech != nil {
 			config.SpeechConfig.LanguageCode = speech.LanguageCode
 		}
@@ -800,6 +816,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	assistant := entry.model.Capabilities["assistant_route"]
+	if assistant && leased {
+		request.System, request.Contents = lease.resolveAssistantSystemTurn(apiKey, request.System, request.Contents)
+		request.assistantSystemResolved = true
+	}
 	if chineseRewriteEligible(request, entry) {
 		request, err = applyChineseRewrite(request)
 		if err != nil {
@@ -811,13 +831,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	restoring := request.restoreModelTurns && !build && !assistant && !route.IsAgent()
 	if restoring && c.turns != nil {
-		if !route.IsInteraction() {
-			var tip turnLink
-			request.Contents, request.turnToken, tip = c.turns.restore(apiKey, request.Contents)
-			request.turnChain = turnChain{contents: request.Contents, tip: tip}
-		} else {
-			request.turnChain = turnChain{contents: request.Contents, tip: turnChain{}.tipOf(request.Contents)}
+		var tip turnLink
+		request.Contents, request.turnToken, tip = c.turns.restore(apiKey, request.Contents)
+		if route.IsInteraction() {
+			request.turnToken = ""
 		}
+		request.turnChain = turnChain{contents: request.Contents, tip: tip}
 	}
 	if err := validateVideoParts(request.Contents); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -1023,6 +1042,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 		}
 		err := decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+		response.finish(err)
 		// 写代码助手的调用块错误已在 trajectory 内重答，这里只重新生成发送与读取失败
 		for regenerated := 0; regenerated < regenerations && regenerable(ctx, err, finish, committed) && (err != nil || !assistant); regenerated++ {
 			if err != nil {
@@ -1043,6 +1063,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose = closeOnCancel(response)
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+			response.finish(err)
 		}
 		// 模型在回复工具开启时若发出 final(more=true) 后即结束回合（期待工具返回），自动回传 functionResponse 续接剩余段落
 		replyContinued := false
@@ -1089,6 +1110,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			stopClose = closeOnCancel(response)
 			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+			response.finish(err)
 			if prevUsage != nil {
 				if current := cmp.Or(usage, roundUsage); current != nil {
 					merged := mergeContinuedUsage(*prevUsage, *current)
@@ -1377,7 +1399,7 @@ func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, en
 	}
 	request.continuationProof = response.Proof
 	return response, func(source io.Reader, emit func(Event) error) error {
-		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, restoreFunctionNames(request.Tools.Functions, emit), switched)
+		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, response.finish, restoreFunctionNames(request.Tools.Functions, emit), switched)
 	}, nil
 }
 
@@ -1393,14 +1415,16 @@ func ContextWithContinuationAccounts(ctx context.Context, accounts ContinuationA
 }
 
 // decodePlaygroundRounds 解码 GenerateContent 流，上游要求续写时携带续写 token 发送下一轮，续写轮以可换账户的错误失败时经上下文中的 ContinuationAccounts 换账户重发并调用 switched，没有其他账户时返回该轮的上游错误，各轮输出依次转发
-func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, emit func(Event) error, switched func(context.Context, string)) error {
+func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, finishRound func(error), emit func(Event) error, switched func(context.Context, string)) error {
 	total := int64(0)
 	if defaults.ContinuedOutputTokens > 0 {
 		config, err := encodeGenerationConfig(request.Config, defaults)
 		if err != nil {
 			return err
 		}
-		total, _ = config[3].(int64)
+		if len(config) > 3 {
+			total, _ = config[3].(int64)
+		}
 	}
 	var previous *Usage
 	closeRound := func() {}
@@ -1427,11 +1451,14 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			}
 		}
 		if err := DecodeGenerateStream(source, decoder, forward); err != nil {
+			finishRound(err)
 			return err
 		}
 		if err := decoder.End(); err != nil {
+			finishRound(err)
 			return err
 		}
+		finishRound(nil)
 		if decoder.continuation == "" {
 			return nil
 		}
@@ -1489,6 +1516,7 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			stopClose()
 			_ = response.Body.Close()
 		}
+		finishRound = response.finish
 		source = observeStreamActivity(ctx, response.Body)
 	}
 }

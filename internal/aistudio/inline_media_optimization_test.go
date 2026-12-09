@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 // TestStickyRoutingForInlineMedia 测试内联附件提取、InlineMediaAccounts 按字节/命中数排序、分层 PreferIdlePage 调度及过期过滤
@@ -1549,4 +1551,348 @@ func TestPrewarmInlineMediaAsyncStandaloneBindAndConcurrentCase3Idempotent(t *te
 	if got := checkImageCalls.Load(); got == 0 {
 		t.Fatal("expected Case 3 image upload to trigger CheckImage")
 	}
+}
+
+type summaryTestDriveTransport struct {
+	doRPC           func(context.Context, RPCRequest) (*RPCResponse, error)
+	uploadDrive     func(context.Context, string, string, UploadRequest) (FileRef, error)
+	mu              sync.Mutex
+	deletedIDs      []string
+	invalidatedAccs []string
+}
+
+func (s *summaryTestDriveTransport) Do(ctx context.Context, req RPCRequest) (*RPCResponse, error) {
+	return s.doRPC(ctx, req)
+}
+
+func (s *summaryTestDriveTransport) UploadDrive(ctx context.Context, accountID, token string, req UploadRequest) (FileRef, error) {
+	return s.uploadDrive(ctx, accountID, token, req)
+}
+
+func (s *summaryTestDriveTransport) DownloadDrive(_ context.Context, _, _, _ string) (MediaStream, error) {
+	return MediaStream{}, fmt.Errorf("not implemented")
+}
+
+func (s *summaryTestDriveTransport) DeleteDrive(_ context.Context, _, _, fileID string) error {
+	s.mu.Lock()
+	s.deletedIDs = append(s.deletedIDs, fileID)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *summaryTestDriveTransport) InvalidateAccountDrive(accountID string) {
+	s.mu.Lock()
+	s.invalidatedAccs = append(s.invalidatedAccs, accountID)
+	s.mu.Unlock()
+}
+
+// TestCase3UploadFailureSummaryMergeRegression 验证融合后的 Case 3 uploadFailureSummary 三处高危路径：
+// 1. 配额满 + 确定认证失效并发时，不得吞掉认证失效，且必须清理 Drive 缓存并确认账户认证失败；
+// 2. Lookup 阶段缺授权 + 内部取消经 lookupSummary.allAuthMissing() 正确回退，调用 replaceUploaded() 替换已缓存附件并触发页面 inlineOnPage；
+// 3. 并发上传后 bindOrCleanupInlineJobs 报错必须同时记入 summary，避免被并发的 storageQuotaExceeded 误判为 allQuotaExceeded 而静默吞错。
+func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("quota exceeded plus auth failure keeps auth failure and invalidates drive cache", func(t *testing.T) {
+		quotaErr := &RPCError{
+			Method:     "DriveUpload",
+			StatusCode: http.StatusForbidden,
+			Message:    `{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}`,
+		}
+		authErr := &RPCError{
+			Method:     "DriveUpload",
+			StatusCode: http.StatusUnauthorized,
+			Code:       16,
+			Message:    "Invalid Credentials",
+		}
+
+		// 先直接验证 uploadFailureSummary 与 allErrorsMatch 在 [quota, auth] 顺序下不会误判为 allQuotaExceeded 或吞掉 authErr
+		if driveStorageQuotaExceeded(errors.Join(quotaErr, authErr)) {
+			t.Fatal("driveStorageQuotaExceeded(Join(quota, auth)) = true, want false")
+		}
+		if !DefinitiveAuthenticationFailure(errors.Join(quotaErr, authErr)) {
+			t.Fatal("DefinitiveAuthenticationFailure(Join(quota, auth)) = false, want true")
+		}
+		var directSummary uploadFailureSummary
+		directSummary.add(quotaErr, false)
+		directSummary.add(authErr, false)
+		if directSummary.allQuotaExceeded() {
+			t.Fatal("directSummary.allQuotaExceeded() = true when authErr also present, want false")
+		}
+		if directSummary.authErr != authErr {
+			t.Fatalf("directSummary.authErr = %v, want %v", directSummary.authErr, authErr)
+		}
+
+		// 端到端验证 Case 3 并发上传遇到认证失效与配额满时，返回确定认证失效、清理 Drive 缓存并确认账户认证失败
+		v1Entered := make(chan struct{})
+		releaseV1 := make(chan struct{})
+		transport := &summaryTestDriveTransport{
+			doRPC: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
+				switch req.Method {
+				case "GenerateAccessToken":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`["fresh-tok"]`)),
+					}, nil
+				case "GetAppFolder":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`["fresh-folder"]`)),
+					}, nil
+				}
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+				}, nil
+			},
+			uploadDrive: func(_ context.Context, _, _ string, req UploadRequest) (FileRef, error) {
+				if req.Name == "v1.mp4" {
+					close(v1Entered)
+					<-releaseV1
+					return FileRef{}, quotaErr
+				}
+				<-v1Entered
+				close(releaseV1)
+				return FileRef{}, authErr
+			},
+		}
+
+		acc := &Account{
+			ID:      "acc-quota-auth",
+			Config:  AccountConfig{Enabled: true},
+			State:   AccountReady,
+			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+		}
+		pool := NewAccountPool([]*Account{acc}, 2)
+		var sessionChecked atomic.Int32
+		pool.SetSessionCheck(func(_ context.Context, _ *Account) error {
+			sessionChecked.Add(1)
+			return camoufoxnative.ErrAuthenticationRequired
+		})
+		client := NewClient(ClientOptions{Transport: transport})
+		service := NewPooledService(pool, client)
+
+		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+		if err != nil {
+			t.Fatalf("AcquireFor failed: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		contents := []Content{{
+			Role: RoleUser,
+			Parts: []Part{
+				{InlineData: NewBlob("video/mp4", []byte("video-one-quota")), DisplayName: "v1.mp4"},
+				{InlineData: NewBlob("video/mp4", []byte("video-two-auth")), DisplayName: "v2.mp4"},
+			},
+		}}
+
+		_, _, uploadErr := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false)
+		if uploadErr == nil {
+			t.Fatal("expected non-nil error when auth failure co-occurs with storageQuotaExceeded")
+		}
+		if !DefinitiveAuthenticationFailure(uploadErr) {
+			t.Fatalf("expected DefinitiveAuthenticationFailure(err)=true, got %v", uploadErr)
+		}
+		if tok := client.cachedDriveTokenFor(acc.ID, acc, acc.authGeneration); tok != "" {
+			t.Fatalf("expected drive token cache invalidated, got %q", tok)
+		}
+		if folder := client.cachedAppFolderFor(acc.ID, acc, acc.authGeneration); folder != "" {
+			t.Fatalf("expected app folder cache invalidated, got %q", folder)
+		}
+		transport.mu.Lock()
+		invalidated := append([]string(nil), transport.invalidatedAccs...)
+		transport.mu.Unlock()
+		if len(invalidated) == 0 || invalidated[0] != acc.ID {
+			t.Fatalf("expected transport InvalidateAccountDrive(%q), got %v", acc.ID, invalidated)
+		}
+		if sessionChecked.Load() == 0 {
+			t.Fatal("expected ConfirmAuthenticationFailure to run session check")
+		}
+		if acc.State != AccountAuthRequired {
+			t.Fatalf("expected account state %q after auth failure, got %q", AccountAuthRequired, acc.State)
+		}
+	})
+
+	t.Run("lookup auth missing plus internal cancel falls back, replaces cached items and calls inlineOnPage", func(t *testing.T) {
+		folderStarted := make(chan struct{})
+		transport := &summaryTestDriveTransport{
+			doRPC: func(reqCtx context.Context, req RPCRequest) (*RPCResponse, error) {
+				switch req.Method {
+				case "GetAppFolder":
+					close(folderStarted)
+					<-reqCtx.Done()
+					return nil, reqCtx.Err()
+				case "GenerateAccessToken":
+					<-folderStarted
+					return nil, &RPCError{
+						Method:     "GenerateAccessToken",
+						StatusCode: http.StatusUnauthorized,
+						Code:       16,
+						Message:    "OAuth error: unauthorized_client.",
+					}
+				case "CountTokens":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`[10]`)),
+					}, nil
+				}
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+				}, nil
+			},
+			uploadDrive: func(_ context.Context, _, _ string, _ UploadRequest) (FileRef, error) {
+				t.Error("UploadDrive should not be called when lookup fails with unauthorized_client")
+				return FileRef{}, errors.New("unexpected UploadDrive")
+			},
+		}
+
+		cachedImg := NewBlob("image/png", []byte("cached-png-bytes"))
+		cachedPart := Part{InlineData: cachedImg, DisplayName: "cached.png"}
+		cachedKey := inlineMediaKeyOf(cachedPart)
+		dir := t.TempDir()
+		acc := &Account{
+			ID:          "acc-lookup-noauth-cancel",
+			Directory:   dir,
+			RuntimePath: filepath.Join(dir, runtimeStateName),
+			Config:      AccountConfig{Enabled: true},
+			State:       AccountReady,
+			Models:      []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+			runtime:     accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+		}
+		pool := NewAccountPool([]*Account{acc}, 2)
+		if err := pool.bindInlineMediaAccount(ctx, acc, FileRef{ID: "cached-file-0", Name: "cached.png", MIME: cachedImg.MIME}, cachedKey, int64(len(cachedImg.Data))); err != nil {
+			t.Fatalf("bindInlineMediaAccount failed: %v", err)
+		}
+		client := NewClient(ClientOptions{Transport: transport})
+		service := NewPooledService(pool, client)
+
+		mockRuntime := &mockPageUploaderRuntime{}
+		pageWorkers.Store(acc.ID, &NativeWorker{accountID: acc.ID, runtime: mockRuntime})
+		t.Cleanup(func() { pageWorkers.Delete(acc.ID) })
+
+		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+		if err != nil {
+			t.Fatalf("AcquireFor failed: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		contents := []Content{{
+			Role: RoleUser,
+			Parts: []Part{
+				cachedPart,
+				{InlineData: NewBlob("video/mp4", []byte("new-video-bytes")), DisplayName: "pending.mp4"},
+			},
+		}}
+
+		rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false)
+		if err != nil {
+			t.Fatalf("expected graceful fallback via lookupSummary.allAuthMissing(), got err: %v", err)
+		}
+		defer func() { _ = copies.Cleanup() }()
+
+		if rewritten[0].Parts[0].File == nil || rewritten[0].Parts[0].File.ID != "cached-file-0" || rewritten[0].Parts[0].InlineData != nil {
+			t.Fatalf("expected replaceUploaded() to rewrite cached part 0 to FileRef cached-file-0, got %+v", rewritten[0].Parts[0])
+		}
+		if rewritten[0].Parts[1].InlineData == nil || rewritten[0].Parts[1].File != nil {
+			t.Fatalf("expected un-uploaded video part 1 to stay inline, got %+v", rewritten[0].Parts[1])
+		}
+		if len(mockRuntime.inlinedFiles) != 1 || mockRuntime.inlinedFiles[0].name != "pending.mp4" {
+			t.Fatalf("expected inlineOnPage() called with staged pending.mp4, got %+v", mockRuntime.inlinedFiles)
+		}
+	})
+
+	t.Run("bindOrCleanupInlineJobs error recorded in summary prevents quota fallback swallowing", func(t *testing.T) {
+		uploadedOK := make(chan struct{})
+		transport := &summaryTestDriveTransport{
+			doRPC: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
+				switch req.Method {
+				case "GenerateAccessToken":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`["bind-tok"]`)),
+					}, nil
+				case "GetAppFolder":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`["bind-folder"]`)),
+					}, nil
+				}
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+				}, nil
+			},
+			uploadDrive: func(_ context.Context, _, _ string, req UploadRequest) (FileRef, error) {
+				if req.Name == "v-ok-bind-conflict.mp4" {
+					close(uploadedOK)
+					// 返回一个已被另一账户绑定的文件 ID，使 bindOrCleanupInlineJobs 返回冲突错误并回收孤儿文件
+					return FileRef{ID: "owned-by-other", Name: req.Name, MIME: req.MIME}, nil
+				}
+				<-uploadedOK
+				return FileRef{}, &RPCError{
+					Method:     "DriveUpload",
+					StatusCode: http.StatusForbidden,
+					Message:    `{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}`,
+				}
+			},
+		}
+
+		otherAcc := &Account{
+			ID:      "acc-other-owner",
+			Config:  AccountConfig{Enabled: true},
+			State:   AccountReady,
+			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"owned-by-other": {Kind: "inline-media"}}},
+		}
+		dir := t.TempDir()
+		targetAcc := &Account{
+			ID:          "acc-bind-err",
+			Directory:   dir,
+			RuntimePath: filepath.Join(dir, runtimeStateName),
+			Config:      AccountConfig{Enabled: true},
+			State:       AccountReady,
+			Models:      []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+			runtime:     accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+		}
+		pool := NewAccountPool([]*Account{otherAcc, targetAcc}, 2)
+		client := NewClient(ClientOptions{Transport: transport})
+		service := NewPooledService(pool, client)
+
+		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: targetAcc.ID, anyState: true})
+		if err != nil {
+			t.Fatalf("AcquireFor failed: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		contents := []Content{{
+			Role: RoleUser,
+			Parts: []Part{
+				{InlineData: NewBlob("video/mp4", []byte("video-bind-conflict")), DisplayName: "v-ok-bind-conflict.mp4"},
+				{InlineData: NewBlob("video/mp4", []byte("video-quota-full")), DisplayName: "v-quota.mp4"},
+			},
+		}}
+
+		_, _, uploadErr := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false)
+		if uploadErr == nil {
+			t.Fatal("expected bindOrCleanupInlineJobs error not to be swallowed by concurrent storageQuotaExceeded")
+		}
+		if !strings.Contains(uploadErr.Error(), "owned-by-other") {
+			t.Fatalf("expected bind error mentioning owned-by-other, got %v", uploadErr)
+		}
+		transport.mu.Lock()
+		deleted := append([]string(nil), transport.deletedIDs...)
+		transport.mu.Unlock()
+		if len(deleted) != 1 || deleted[0] != "owned-by-other" {
+			t.Fatalf("expected orphan file owned-by-other to be deleted by bindOrCleanupInlineJobs, got %v", deleted)
+		}
+	})
 }

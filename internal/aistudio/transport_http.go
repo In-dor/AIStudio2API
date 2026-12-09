@@ -17,9 +17,25 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
-const publicDiscoveryUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0"
+const (
+	publicDiscoveryUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+	defaultAcceptLanguage    = "en-US,en;q=0.9"
+	firefoxAcceptEncoding    = "gzip, deflate, br, zstd"
+)
+
+// accountAcceptLanguage 返回账户的 Accept-Language 请求头，未配置语言时回退到默认值
+func accountAcceptLanguage(account *Account) string {
+	if account != nil {
+		if language := account.AcceptLanguage(); language != "" {
+			return language
+		}
+	}
+	return defaultAcceptLanguage
+}
 
 var makerSuiteAPIKeyPattern = regexp.MustCompile(`"WIu0Nc":"([^"]+)"`)
 
@@ -211,8 +227,16 @@ func DiscoverPublicHeaders(ctx context.Context, client *http.Client) (http.Heade
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	request.Header.Set("User-Agent", publicDiscoveryUserAgent)
+	request.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	request.Header.Set("Accept-Language", defaultAcceptLanguage)
+	request.Header.Set("Accept-Encoding", firefoxAcceptEncoding)
+	request.Header.Set("Upgrade-Insecure-Requests", "1")
+	request.Header.Set("Sec-Fetch-Dest", "document")
+	request.Header.Set("Sec-Fetch-Mode", "navigate")
+	request.Header.Set("Sec-Fetch-Site", "none")
+	request.Header.Set("Sec-Fetch-User", "?1")
+	request.Header.Set("Priority", "u=0, i")
 	response, err := sendHTTP(client, request)
 	if err != nil {
 		return nil, fmt.Errorf("读取 AI Studio 首页: %w", err)
@@ -295,6 +319,8 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 		}
 		header.Set("User-Agent", public.Get("User-Agent"))
 		header.Set("Accept", "*/*")
+		header.Set("Accept-Language", accountAcceptLanguage(account))
+		header.Set("Accept-Encoding", firefoxAcceptEncoding)
 		header.Set("Origin", aiStudioOrigin)
 		header.Set("Referer", aiStudioOrigin+"/")
 		header.Set("Sec-Fetch-Dest", "empty")
@@ -302,9 +328,6 @@ func (t *MakerSuiteHTTPTransport) UploadAssistantFile(ctx context.Context, accou
 		header.Set("Sec-Fetch-Site", "same-origin")
 		if account.Config.AuthUser > 0 {
 			header.Set("X-Goog-Authuser", strconv.Itoa(account.Config.AuthUser))
-		}
-		if language := account.AcceptLanguage(); language != "" {
-			header.Set("Accept-Language", language)
 		}
 		header.Set("Cookie", cookie)
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(body))
@@ -398,11 +421,12 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		return response, nil
 	}
 	var headers http.Header
+	var flightGen uint64
 	var err error
 	if lease != nil {
 		_, headers, err = prepareProtocolHeaders(ctx, lease, rpc, t.signer, t.headers, t.now(), true)
 	} else {
-		_, headers, err = prepareProtocolHeadersForAccount(ctx, t.pool, account, rpc, t.signer, t.headers, t.now(), true)
+		_, flightGen, headers, err = prepareProtocolHeadersForAccount(ctx, t.pool, account, rpc, t.signer, t.headers, t.now(), true)
 	}
 	if err != nil {
 		return nil, releaseOnError(err)
@@ -425,7 +449,7 @@ func (t *MakerSuiteHTTPTransport) Do(ctx context.Context, rpc RPCRequest) (*RPCR
 		if lease != nil {
 			mergeErr = lease.MergeSetCookieHeaders(setCookies, rpc.URL, t.now())
 		} else {
-			mergeErr = t.pool.mergeSetCookieHeaders(account, setCookies, rpc.URL, t.now())
+			_, mergeErr = t.pool.mergeSetCookieHeadersFor(account, true, flightGen, setCookies, rpc.URL, t.now())
 		}
 		if mergeErr != nil {
 			_ = response.Body.Close()
@@ -453,7 +477,15 @@ func (t *MakerSuiteHTTPTransport) FetchStatic(ctx context.Context, accountID str
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("User-Agent", publicDiscoveryUserAgent)
+	priority := ""
+	if parsed, err := url.Parse(address); err == nil && camoufoxnative.FrontendBundle(parsed) {
+		priority = "u=1"
+	}
+	headers := subresourceHeaders(address, "*/*", "script", priority)
+	headers.Set("User-Agent", publicDiscoveryUserAgent)
+	headers.Set("Accept-Language", accountAcceptLanguage(account))
+	headers.Set("Accept-Encoding", firefoxAcceptEncoding)
+	request.Header = headers
 	response, err := sendHTTP(client, request)
 	if err != nil {
 		return nil, err
@@ -580,12 +612,13 @@ func prepareProtocolHeadersForAccount(
 	provider ProtocolHeaderProvider,
 	now time.Time,
 	includeCookie bool,
-) (StorageState, http.Header, error) {
-	state, err := pool.reloadStorageState(account)
+) (StorageState, uint64, http.Header, error) {
+	state, generation, err := pool.reloadStorageStateWithGeneration(account)
 	if err != nil {
-		return StorageState{}, nil, fmt.Errorf("读取账户 storage state: %w", err)
+		return StorageState{}, 0, nil, fmt.Errorf("读取账户 storage state: %w", err)
 	}
-	return buildProtocolHeaders(ctx, account, state, rpc, signer, provider, now, includeCookie)
+	builtState, headers, err := buildProtocolHeaders(ctx, account, state, rpc, signer, provider, now, includeCookie)
+	return builtState, generation, headers, err
 }
 
 func buildProtocolHeaders(
@@ -626,15 +659,13 @@ func buildProtocolHeaders(
 	}
 	headers.Set("Authorization", authorization)
 	headers.Set("Accept", "*/*")
-	headers.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	headers.Set("Accept-Encoding", firefoxAcceptEncoding)
 	headers.Set("Origin", aiStudioOrigin)
 	headers.Set("Referer", aiStudioOrigin+"/")
 	headers.Set("Sec-Fetch-Dest", "empty")
 	headers.Set("Sec-Fetch-Mode", "cors")
 	headers.Set("Sec-Fetch-Site", "same-site")
-	if language := account.AcceptLanguage(); language != "" {
-		headers.Set("Accept-Language", language)
-	}
+	headers.Set("Accept-Language", accountAcceptLanguage(account))
 	if includeCookie {
 		cookie, err := state.CookieHeader(rpc.URL, now)
 		if err != nil {

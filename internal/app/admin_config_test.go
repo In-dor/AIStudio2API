@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -717,5 +718,114 @@ func TestAdminConfigBuildChatProtocolAndIgnoreThoughtSignatureHotReload(t *testi
 	invalid.BuildChatProtocol = "bogus"
 	if _, err := admin.UpdateRuntimeConfig(ctx, invalid); err == nil {
 		t.Fatal("expected invalid BuildChatProtocol to fail validation")
+	}
+}
+
+// TestAdminConfigBuildChatAccountsAndIgnoreThoughtSignatureHotReload 验证 BUILD_CHAT_ACCOUNTS 与 IGNORE_THOUGHT_SIGNATURE 联合热更新免重启、落盘往返与号池选号即时隔离
+func TestAdminConfigBuildChatAccountsAndIgnoreThoughtSignatureHotReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	cfg := config.Default()
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	models := []aistudio.Model{
+		{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}},
+		{ID: "gemini-2.5-flash-build", Methods: []string{"generateContent"}},
+	}
+	accBuild := &aistudio.Account{
+		ID:     "acc-build",
+		Config: aistudio.AccountConfig{Label: "acc-build", Enabled: true},
+		State:  aistudio.AccountReady,
+		Models: models,
+	}
+	accNormal := &aistudio.Account{
+		ID:     "acc-normal",
+		Config: aistudio.AccountConfig{Label: "acc-normal", Enabled: true},
+		State:  aistudio.AccountReady,
+		Models: models,
+	}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{accBuild, accNormal}, 2)
+	client := aistudio.NewClient(aistudio.ClientOptions{})
+	pooled := aistudio.NewPooledService(pool, client)
+	requests := newRequestRegistry()
+	defer requests.close()
+	service := newTrackedService(ctx, pooled, pool, requests, nil, time.Minute)
+	service.pooled = pooled
+	service.ApplyHotConfig(cfg)
+	admin := newRuntimeAdmin(ctx, pool, nil, service, requests, nil, nil, cfg)
+	admin.configPath = path
+	manager := &runtimeManager{
+		activeManagement: cfg,
+		requests:         requests,
+		current:          &runtimeGeneration{service: &stubStateService{state: "RUNNING"}, config: cfg},
+	}
+
+	value, err := admin.RuntimeConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.BuildChatAccounts != "" || !value.IgnoreThoughtSignature || !value.StripThoughtSignatures {
+		t.Fatalf("unexpected defaults: build_chat_accounts=%q ignore=%v strip=%v", value.BuildChatAccounts, value.IgnoreThoughtSignature, value.StripThoughtSignatures)
+	}
+
+	// 同时更新 BuildChatAccounts 与 IgnoreThoughtSignature=false：免重启、双字段同步且号池隔离即时生效
+	value.BuildChatAccounts = "acc-build"
+	value.IgnoreThoughtSignature = false
+	updated, err := admin.UpdateRuntimeConfig(ctx, value)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig failed: %v", err)
+	}
+	decorated := manager.decorateRuntimeConfig(updated, cfg)
+	if decorated.ServiceRestartRequired || decorated.ManagementRestartRequired {
+		t.Fatalf("changing BuildChatAccounts + IgnoreThoughtSignature should not require restart: %+v", decorated)
+	}
+	if updated.BuildChatAccounts != "acc-build" || updated.IgnoreThoughtSignature || updated.StripThoughtSignatures {
+		t.Fatalf("unexpected updated DTO: build_chat_accounts=%q ignore=%v strip=%v", updated.BuildChatAccounts, updated.IgnoreThoughtSignature, updated.StripThoughtSignatures)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if saved.BuildChatAccounts != "acc-build" || saved.IgnoreThoughtSignature || saved.StripThoughtSignatures {
+		t.Fatalf("unexpected saved config: build_chat_accounts=%q ignore=%v strip=%v", saved.BuildChatAccounts, saved.IgnoreThoughtSignature, saved.StripThoughtSignatures)
+	}
+	service.ApplyHotConfig(saved)
+	if pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = true, want false")
+	}
+	buildScope := pool.ScopedSelection(ctx, aistudio.AccountSelection{ModelID: "gemini-2.5-flash-build"})
+	if !reflect.DeepEqual(buildScope.AllowedAccountIDs, []string{"acc-build"}) {
+		t.Fatalf("build model AllowedAccountIDs = %v, want [acc-build]", buildScope.AllowedAccountIDs)
+	}
+	normalScope := pool.ScopedSelection(ctx, aistudio.AccountSelection{ModelID: "gemini-2.5-flash"})
+	if !reflect.DeepEqual(normalScope.AllowedAccountIDs, []string{"acc-normal"}) {
+		t.Fatalf("normal model AllowedAccountIDs = %v, want [acc-normal]", normalScope.AllowedAccountIDs)
+	}
+
+	// 关闭 BuildChatModels 并经 StripThoughtSignatures=true 双向回切：撤销 -build 隔离并恢复默认签名清理
+	next := updated
+	next.BuildChatModels = false
+	next.StripThoughtSignatures = true
+	updated2, err := admin.UpdateRuntimeConfig(ctx, next)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig(2) failed: %v", err)
+	}
+	if !updated2.IgnoreThoughtSignature || !updated2.StripThoughtSignatures || updated2.BuildChatModels {
+		t.Fatalf("unexpected updated2: build_chat_models=%v ignore=%v strip=%v", updated2.BuildChatModels, updated2.IgnoreThoughtSignature, updated2.StripThoughtSignatures)
+	}
+	saved2, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load(2) failed: %v", err)
+	}
+	service.ApplyHotConfig(saved2)
+	if !pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = false, want true")
+	}
+	normalScope2 := pool.ScopedSelection(ctx, aistudio.AccountSelection{ModelID: "gemini-2.5-flash"})
+	if normalScope2.AllowedAccountIDs != nil {
+		t.Fatalf("expected unrestricted normal model scope when BuildChatModels=false, got %v", normalScope2.AllowedAccountIDs)
 	}
 }
