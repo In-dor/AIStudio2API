@@ -22,8 +22,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/base64simd"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
@@ -35,20 +37,18 @@ const driveUploadURL = "https://content.googleapis.com/upload/drive/v3/files?upl
 // driveDiscoveryURL 是 gapi 加载 Drive v3 时读取 discovery 文档的地址，%s 为页面的 API key
 const driveDiscoveryURL = "https://clients6.google.com/discovery/v1/apis/drive/v3/rest?pp=0&fields=kind%%2Cname%%2Cversion%%2CrootUrl%%2CservicePath%%2Cresources%%2Cparameters%%2Cmethods%%2CbatchPath%%2Cid&key=%s&%%24unique=gc953"
 
-// gapiBoundary 是官网 gapi 多部分上传的分隔串
+// gapiBoundary 是官网 gapi 多部分上传的分隔串，依据见 docs/protocol.md「6. 函数、Google 工具、Drive 与媒体」
 const gapiBoundary = "uhgzr7onafciig6fij3kisl4q"
 const driveResumableUploadURL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id"
+
+// driveUploadChunkSize 是未知长度文件 resumable 分块上传的单块字节数（8 MiB，须为 256 KiB 的整数倍）
 const driveUploadChunkSize = 8 << 20
+
+// driveCleanupTimeout 是删除临时、孤儿或过期 Drive 文件及解除绑定时的单次超时
 const driveCleanupTimeout = 5 * time.Second
 
-// DirectInlineMediaMaxBytes 是直接内联发送的最大附件字节数阈值 (15 MiB)
-const DirectInlineMediaMaxBytes = 15 << 20
-const directInlineMediaMaxBytes = DirectInlineMediaMaxBytes
-
-// driveNoAuthCacheTTL 是账户缺少 Google Drive 授权状态的缓存时长 (10 分钟)
-const driveNoAuthCacheTTL = 10 * time.Minute
-
-// UploadRequest 表示一次 Drive 文件上传
+// UploadRequest 描述一次 Drive 文件上传
+// Size > 0 走 multipart/related，Size < 0 走 resumable 分块上传（MaxSize > 0 时限制上限），单位为字节
 type UploadRequest struct {
 	AccountID string
 	// Alias 是客户端指定的公开文件名
@@ -59,6 +59,8 @@ type UploadRequest struct {
 	Size    int64
 	MaxSize int64
 	Reader  io.Reader
+	// RawBase64 是与 Reader 原始内容等价的已校验标准 Base64 切片，multipart 上传直接透传以省去解码再重编码
+	RawBase64 []byte
 	// ExpiresAfter 是文件自上传起的有效期，为 0 时不过期
 	ExpiresAfter time.Duration
 	// ResolveFields 在文件内容上传后返回最终的用途与有效期，非空时取代 Purpose 与 ExpiresAfter
@@ -403,7 +405,7 @@ type driveDiscoveryStarter interface {
 	StartDriveDiscoveryAsync(context.Context, *Account)
 }
 
-// prewarmDriveUpload 预拨账户 Drive 上传主机与 discovery 主机的连接，传输层不支持时不做
+// prewarmDriveUpload 预拨账户 Drive 上传主机与 discovery 主机的连接
 func (c *Client) prewarmDriveUpload(ctx context.Context, accountID string) {
 	if prewarmer, ok := c.transport.(driveUploadPrewarmer); ok {
 		prewarmer.PrewarmDriveUpload(ctx, accountID)
@@ -412,7 +414,7 @@ func (c *Client) prewarmDriveUpload(ctx context.Context, accountID string) {
 	}
 }
 
-// startDriveDiscoveryAsync 在后台启动账户首次 Drive discovery，传输层不支持时不做
+// startDriveDiscoveryAsync 在后台启动账户首次 Drive discovery
 func (c *Client) startDriveDiscoveryAsync(ctx context.Context, account *Account) {
 	if starter, ok := c.transport.(driveDiscoveryStarter); ok {
 		starter.StartDriveDiscoveryAsync(ctx, account)
@@ -436,13 +438,12 @@ func ContextWithInlineMediaTiming(ctx context.Context, timing *InlineMediaTiming
 	return context.WithValue(ctx, inlineMediaTimingKey{}, timing)
 }
 
-// inlineMediaTimingFrom 返回 ctx 中的内联附件分项耗时记录器，没有时为 nil
 func inlineMediaTimingFrom(ctx context.Context) *InlineMediaTiming {
 	timing, _ := ctx.Value(inlineMediaTimingKey{}).(*InlineMediaTiming)
 	return timing
 }
 
-// driveLookupFlightTimeout 是账户级令牌或应用文件夹共享查询与后台 discovery 的上限
+// driveLookupFlightTimeout 是账户级令牌、应用文件夹共享查询与后台 discovery 的单次超时上限
 const driveLookupFlightTimeout = 30 * time.Second
 
 // driveCacheMatchesAccount 判断缓存项属于 account 的认证代次 authGen，account 为 nil 时不比较
@@ -559,47 +560,29 @@ func doCancellableFlight[K comparable, V any](
 	}
 }
 
-// driveNoAuthRPCError 返回与上游缺少 Google Drive 授权一致的 401/16 RPC 错误，供负缓存快速短路使用
-func driveNoAuthRPCError(method string) error {
-	return &RPCError{
-		Method:     method,
-		StatusCode: http.StatusUnauthorized,
-		Code:       16,
-		Message:    "OAuth error: unauthorized_client.",
-	}
-}
-
-// cachedDriveTokenFor 按账户指针与认证代次返回账户级缓存中仍在有效期的 Drive access token
+// cachedDriveTokenFor 返回仍在 pageTokenLifetime 内的 Drive access token 缓存
 func (c *Client) cachedDriveTokenFor(accountID string, account *Account, authGen uint64) string {
 	return c.cachedDriveValueFor(&c.driveTokens, accountID, account, authGen, pageTokenLifetime)
 }
 
-// storeDriveTokenFor 按账户指针与认证代次写入 Drive access token 缓存，at 为零值时按当前时刻记，同一账户已有更新代次的项时不覆盖
 func (c *Client) storeDriveTokenFor(accountID string, account *Account, authGen uint64, token string, at time.Time) {
 	c.storeDriveValueFor(&c.driveTokens, accountID, account, authGen, token, at)
 }
 
-// invalidateDriveToken 在账户缓存中的 token 等于 oldToken 时删除它，oldToken 为空时无条件删除
 func (c *Client) invalidateDriveToken(accountID, oldToken string) {
 	c.invalidateDriveValue(&c.driveTokens, accountID, oldToken)
 }
 
-// fetchDriveTokenFor 按账户指针与认证代次读取或申请账户 Drive access token 并写入缓存
+// fetchDriveTokenFor 优先命中缓存，否则按账户合并并发查询 Drive access token 并回写缓存
 func (c *Client) fetchDriveTokenFor(ctx context.Context, accountID string, account *Account, authGen uint64) (string, error) {
-	if c.isDriveAuthMissingFor(accountID, account, authGen) {
-		return "", driveNoAuthRPCError("GenerateAccessToken")
-	}
 	if cached := c.cachedDriveTokenFor(accountID, account, authGen); cached != "" {
 		return cached, nil
 	}
 	return doCancellableFlight(ctx, &c.driveCacheMu, &c.driveTokenFlights, accountID, account, driveLookupFlightTimeout, func(fetchCtx context.Context) (string, error) {
-		if c.isDriveAuthMissingFor(accountID, account, authGen) {
-			return "", driveNoAuthRPCError("GenerateAccessToken")
-		}
 		if cached := c.cachedDriveTokenFor(accountID, account, authGen); cached != "" {
 			return cached, nil
 		}
-		token, err := c.generateAccessTokenRPC(fetchCtx, accountID, account, authGen)
+		token, err := c.GenerateAccessToken(fetchCtx, accountID)
 		if err != nil {
 			return "", err
 		}
@@ -608,33 +591,25 @@ func (c *Client) fetchDriveTokenFor(ctx context.Context, accountID string, accou
 	})
 }
 
-// cachedAppFolderFor 按账户指针与认证代次返回账户级缓存中的应用文件夹 ID
+// cachedAppFolderFor 返回无 TTL 过期的账户应用文件夹 ID 缓存
 func (c *Client) cachedAppFolderFor(accountID string, account *Account, authGen uint64) string {
 	return c.cachedDriveValueFor(&c.appFolders, accountID, account, authGen, 0)
 }
 
-// storeAppFolderFor 按账户指针与认证代次写入应用文件夹 ID 缓存，同一账户已有更新代次的项时不覆盖
 func (c *Client) storeAppFolderFor(accountID string, account *Account, authGen uint64, folder string) {
 	c.storeDriveValueFor(&c.appFolders, accountID, account, authGen, folder, time.Time{})
 }
 
-// invalidateAppFolder 在账户缓存中的应用文件夹等于 oldFolder 时删除它，oldFolder 为空时无条件删除
 func (c *Client) invalidateAppFolder(accountID, oldFolder string) {
 	c.invalidateDriveValue(&c.appFolders, accountID, oldFolder)
 }
 
 // fetchAppFolderFor 按账户指针与认证代次读取或申请账户应用文件夹 ID，onSent 在 GetAppFolder 发出后回调
 func (c *Client) fetchAppFolderFor(ctx context.Context, accountID string, account *Account, authGen uint64, onSent func()) (string, error) {
-	if c.isDriveAuthMissingFor(accountID, account, authGen) {
-		return "", driveNoAuthRPCError("GetAppFolder")
-	}
 	if cached := c.cachedAppFolderFor(accountID, account, authGen); cached != "" {
 		return cached, nil
 	}
 	return doCancellableFlight(ctx, &c.driveCacheMu, &c.appFolderFlights, accountID, account, driveLookupFlightTimeout, func(fetchCtx context.Context) (string, error) {
-		if c.isDriveAuthMissingFor(accountID, account, authGen) {
-			return "", driveNoAuthRPCError("GetAppFolder")
-		}
 		if cached := c.cachedAppFolderFor(accountID, account, authGen); cached != "" {
 			return cached, nil
 		}
@@ -644,7 +619,7 @@ func (c *Client) fetchAppFolderFor(ctx context.Context, accountID string, accoun
 			fetchCtx = withRequestWroteHeaders(fetchCtx, fire)
 			defer fire()
 		}
-		folder, err := c.appFolderRPC(fetchCtx, accountID, account, authGen)
+		folder, err := c.appFolder(fetchCtx, accountID)
 		if err != nil {
 			return "", err
 		}
@@ -668,7 +643,6 @@ type driveUploadState struct {
 	folderFromCache bool
 }
 
-// current 返回共享的令牌与应用文件夹
 func (state *driveUploadState) current() (token, folder string) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -687,8 +661,9 @@ func (state *driveUploadState) resolve(c *Client, accountID string, account *Acc
 	return token, folder
 }
 
-// refreshForRetry 在上传以 401 且令牌来自缓存、或 404 且应用文件夹来自缓存失败时失效对应的缓存并刷新，返回重试上传使用的令牌与应用文件夹；不需要重试时 retry 为 false，刷新失败时返回刷新的错误
-// 刷新后以共享取值与账户缓存中更新的取值为准，调用方在重试前自行准备新的数据读取器
+// refreshForRetry 在 401（缓存令牌）或 404（缓存应用文件夹）时失效缓存并刷新，返回重试所需的令牌与文件夹
+// 不满足重试条件时返回 retry=false，刷新失败时返回刷新错误
+// 刷新后优先取账户缓存中的最新值，调用方须在重试前重置数据读取器
 func (c *Client) refreshForRetry(ctx context.Context, accountID string, account *Account, authGen uint64, state *driveUploadState, uploadErr error, useToken, useFolder string) (token, folder string, retry bool, err error) {
 	switch driveUploadHTTPStatus(uploadErr) {
 	case http.StatusUnauthorized:
@@ -723,79 +698,52 @@ func (c *Client) refreshForRetry(ctx context.Context, accountID string, account 
 	return "", "", false, nil
 }
 
+// checkImage 由页面发出官网插入图片时的 CheckImage，响应与错误都不影响上传
+func (c *Client) checkImage(ctx context.Context, accountID string, blob *Blob) {
+	if !strings.HasPrefix(blob.MIME, "image/") {
+		return
+	}
+	if rawB64 := blob.RawBase64(); len(rawB64) >= 4096 {
+		mimeJSON, _ := json.Marshal(blob.MIME)
+		prefix := make([]byte, 0, len(mimeJSON)+6)
+		prefix = append(prefix, `[[`...)
+		prefix = append(prefix, mimeJSON...)
+		prefix = append(prefix, `,"`...)
+		_, _ = c.readRPCParts(issuedByPage(ctx), "CheckImage", accountID, [][]byte{prefix, rawB64, []byte(`"]]`)})
+		return
+	}
+	body, _ := json.Marshal([][]any{{blob.MIME, BlobBase64JSON{blob: blob}}})
+	_, _ = c.readRPC(issuedByPage(ctx), "CheckImage", accountID, body)
+}
+
 // checkImageAsync 与内联图片的上传同时由页面发出官网插入图片时的 CheckImage，响应与错误都不影响上传；返回的函数取消尚未完成的检查，上传不等待检查
 func (c *Client) checkImageAsync(ctx context.Context, accountID string, blob *Blob) context.CancelFunc {
 	if !strings.HasPrefix(blob.MIME, "image/") {
 		return func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	go func() {
-		body, _ := json.Marshal([][]string{{blob.MIME, base64.StdEncoding.EncodeToString(blob.Data)}})
-		_, _ = c.readRPC(issuedByPage(ctx), "CheckImage", accountID, body)
-	}()
+	go c.checkImage(ctx, accountID, blob)
 	return cancel
-}
-
-// generateAccessTokenRPC 执行底层 GenerateAccessToken RPC，内含 driveNoAuth 负缓存短路、写入与成功清除
-func (c *Client) generateAccessTokenRPC(ctx context.Context, accountID string, account *Account, authGen uint64) (string, error) {
-	if c.isDriveAuthMissingFor(accountID, account, authGen) {
-		return "", driveNoAuthRPCError("GenerateAccessToken")
-	}
-	response, err := c.do(ctx, "GenerateAccessToken", accountID, "", []byte(`["users/me"]`), false)
-	if err != nil {
-		if driveAuthorizationMissing(err) {
-			c.storeDriveNoAuthFor(accountID, account, authGen)
-		}
-		return "", err
-	}
-	defer response.Body.Close()
-	token, err := parseFirstString(response.Body, "GenerateAccessToken", "bearer token")
-	if err != nil {
-		return "", err
-	}
-	c.clearDriveNoAuthFor(accountID, account, authGen)
-	return token, nil
-}
-
-// appFolderRPC 执行底层 GetAppFolder RPC，内含 driveNoAuth 负缓存短路、写入与成功清除
-func (c *Client) appFolderRPC(ctx context.Context, accountID string, account *Account, authGen uint64) (string, error) {
-	if c.isDriveAuthMissingFor(accountID, account, authGen) {
-		return "", driveNoAuthRPCError("GetAppFolder")
-	}
-	response, err := c.do(ctx, "GetAppFolder", accountID, "", []byte("[]"), false)
-	if err != nil {
-		if driveAuthorizationMissing(err) {
-			c.storeDriveNoAuthFor(accountID, account, authGen)
-		}
-		return "", err
-	}
-	defer response.Body.Close()
-	folder, err := parseFirstString(response.Body, "GetAppFolder", "应用文件夹 ID")
-	if err != nil {
-		return "", err
-	}
-	c.clearDriveNoAuthFor(accountID, account, authGen)
-	return folder, nil
-}
-
-// leaseAccountAuthGen 从上下文租约提取匹配的账户指针与认证代次，无匹配租约时返回 (nil, 0)
-func leaseAccountAuthGen(ctx context.Context, accountID string) (*Account, uint64) {
-	if lease, ok := AccountLeaseFromContext(ctx); ok && lease.Account() != nil && lease.Account().ID == accountID {
-		return lease.Account(), lease.AuthGeneration()
-	}
-	return nil, 0
 }
 
 // GenerateAccessToken 获取网页账户授权的短期 bearer token
 func (c *Client) GenerateAccessToken(ctx context.Context, accountID string) (string, error) {
-	account, authGen := leaseAccountAuthGen(ctx, accountID)
-	return c.fetchDriveTokenFor(ctx, accountID, account, authGen)
+	response, err := c.do(ctx, "GenerateAccessToken", accountID, "", []byte(`["users/me"]`), false)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	return parseFirstString(response.Body, "GenerateAccessToken", "bearer token")
 }
 
 // appFolder 以官网对话附件上传前的 GetAppFolder 读取账户的应用文件夹 ID
 func (c *Client) appFolder(ctx context.Context, accountID string) (string, error) {
-	account, authGen := leaseAccountAuthGen(ctx, accountID)
-	return c.fetchAppFolderFor(ctx, accountID, account, authGen, nil)
+	response, err := c.do(ctx, "GetAppFolder", accountID, "", []byte("[]"), false)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	return parseFirstString(response.Body, "GetAppFolder", "应用文件夹 ID")
 }
 
 // parseFirstString 读取响应数组索引 0 的非空字符串，name 为错误中的字段名
@@ -843,7 +791,8 @@ func (c *Client) deleteDriveFile(ctx context.Context, accountID string, token st
 	return c.transport.(DriveTransport).DeleteDrive(ctx, accountID, token, fileID)
 }
 
-// UploadFile 使用一个独占账户完成上传并保存资源绑定
+// UploadFile 获取账户并发槽位（按 perAccountConcurrency 分配）完成 Drive 上传并持久化资源绑定
+// 未指定账户且未在上下文固定租约时按空闲槽位优先遍历候选账户，仅在尚未读取请求体且遇确定认证失效时换号重试
 func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (FileRef, error) {
 	fields := UploadFields{Purpose: request.Purpose, ExpiresAfter: request.ExpiresAfter}
 	resolved := request.ResolveFields == nil
@@ -924,7 +873,7 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 	return file, uploadErr
 }
 
-// fileUploadAccountIDs 返回请求所用 API key 可用的上传候选账户，空闲账户在前
+// fileUploadAccountIDs 返回请求所属 API key 可用的上传候选账户，有空闲并发槽位的账户在前
 func (p *AccountPool) fileUploadAccountIDs(ctx context.Context) []string {
 	selection := p.ScopedSelection(ctx, AccountSelection{})
 	p.mu.Lock()
@@ -1016,7 +965,6 @@ func (p *AccountPool) FileMetadata(ctx context.Context, fileID string) (FileMeta
 	return binding.fileMetadata(fileID), nil
 }
 
-// fileMetadata 返回绑定记录的公开文件元数据
 func (binding ResourceBinding) fileMetadata(fileID string) FileMetadata {
 	return FileMetadata{
 		ID: fileID, Name: binding.Name, MIME: binding.MIME, Purpose: binding.Purpose, Size: binding.Size, CreatedAt: binding.CreatedAt,
@@ -1078,7 +1026,7 @@ func (p *AccountPool) ListFiles(ctx context.Context) ([]FileMetadata, error) {
 	return files, nil
 }
 
-// DownloadFile 使用资源创建账户下载 Drive 文件
+// DownloadFile 通过资源所属账户下载 Drive 文件，调用方须关闭返回的 MediaStream.Body 以释放租约
 func (s *PooledService) DownloadFile(ctx context.Context, fileID string) (MediaStream, error) {
 	lease, owned, err := resolveAccountLease(ctx, s.pool, AccountSelection{ResourceID: strings.TrimSpace(fileID)})
 	if err != nil {
@@ -1257,8 +1205,8 @@ func pageCachedDriveToken(accountID string) (string, time.Time) {
 	return "", time.Time{}
 }
 
-// CopyFileReferencesToLease 将文件引用复制到目标账户并返回改写内容
-// 每个来源账户只取一次租约，不同文件最多 inlineMediaUploadConcurrency 个同时复制
+// CopyFileReferencesToLease 将跨账户文件引用复制到目标账户并返回改写后的内容
+// 来源账户按 ID 升序逐一获取一次租约以避免跨账户死锁，不同文件最多 inlineMediaUploadConcurrency 并发复制
 func (s *PooledService) CopyFileReferencesToLease(
 	ctx context.Context,
 	target *AccountLease,
@@ -1672,49 +1620,320 @@ func (s *PooledService) CopyFileReferencesToLease(
 // inlineMediaIdle 是内联附件的 Drive 文件闲置后被删除的时长
 const inlineMediaIdle = time.Hour
 
-// InlineMediaKey 以 MIME、内容的 SHA-256 摘要与请求给出的文件名标识一个内联附件
-type InlineMediaKey struct {
-	MIME   string
-	SHA256 string
-	Name   string
+// DirectInlineMediaMaxBytes 是首轮直接内联发送并后台上传 Drive 的附件总字节上限，同时作为大附件换号优先 Drive 的门槛（15 MiB）
+const DirectInlineMediaMaxBytes int64 = 15 << 20
+
+// inlineAsyncUploadTimeout 是首轮内联后后台异步上传 Drive 的单次超时上限
+const inlineAsyncUploadTimeout = 2 * time.Minute
+
+// inlineMediaPreferDriveBytes 是仍有其他可换账户时，Drive 不可用账户保持内联的原始媒体门槛（与 DirectInlineMediaMaxBytes 统一为 15 MiB）
+const inlineMediaPreferDriveBytes int64 = DirectInlineMediaMaxBytes
+
+// maxInlineMediaFallbackBytes 是无其他可换账户时允许回退内联发送的原始媒体上限（测到能成功的最大值，非上游硬上限）
+const maxInlineMediaFallbackBytes int64 = 200 << 20
+
+// InlineMediaDriveRequiredError 表示附件无法走内联路径（超限或该模型非图片附件需引用 Google Drive）
+// 且当前账户无法使用 Google Drive（无授权或空间已满）
+type InlineMediaDriveRequiredError struct {
+	SizeBytes         int64
+	InlineLimit       int64
+	QuotaExceeded     bool
+	InlineUnsupported bool
 }
 
-type inlineMediaKey = InlineMediaKey
-
-// inlineMediaKeyOf 返回内联附件 part 的标识
-func inlineMediaKeyOf(part Part) InlineMediaKey {
-	digest := part.InlineData.SHA256()
-	return InlineMediaKey{MIME: part.InlineData.MIME, SHA256: base64.StdEncoding.EncodeToString(digest[:]), Name: part.DisplayName}
+func (e *InlineMediaDriveRequiredError) Error() string {
+	reason := "account lacks Google Drive authorization"
+	if e.QuotaExceeded {
+		reason = "account Google Drive storage quota is full"
+	}
+	if e.InlineUnsupported {
+		if e.SizeBytes > 0 {
+			return fmt.Sprintf("non-image attachment (%s) for this model requires Google Drive, and %s", formatInlineBytes(e.SizeBytes), reason)
+		}
+		return fmt.Sprintf("non-image attachments for this model require Google Drive, and %s", reason)
+	}
+	if e.SizeBytes > 0 {
+		return fmt.Sprintf("attachment size %s exceeds inline limit %s and %s", formatInlineBytes(e.SizeBytes), formatInlineBytes(e.InlineLimit), reason)
+	}
+	return fmt.Sprintf("attachment exceeds inline limit %s and %s", formatInlineBytes(e.InlineLimit), reason)
 }
 
-// ExtractInlineMediaKeys 提取 contents 中所有内联附件并去重返回其 InlineMediaKey
-func ExtractInlineMediaKeys(contents []Content) []InlineMediaKey {
-	var keys []InlineMediaKey
-	seen := make(map[InlineMediaKey]bool)
-	for _, content := range contents {
-		for _, part := range content.Parts {
-			if part.InlineData == nil || part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
+func (e *InlineMediaDriveRequiredError) HTTPStatus() int {
+	if e.InlineUnsupported {
+		return http.StatusBadRequest
+	}
+	return http.StatusRequestEntityTooLarge
+}
+
+func (e *InlineMediaDriveRequiredError) ErrorCode() string {
+	if e.InlineUnsupported {
+		return "invalid_request"
+	}
+	return "file_too_large"
+}
+
+func formatInlineBytes(n int64) string {
+	if n >= 1<<20 {
+		if n%(1<<20) == 0 {
+			return fmt.Sprintf("%d MiB", n>>20)
+		}
+		return fmt.Sprintf("%.2f MiB", float64(n)/(1<<20))
+	}
+	if n >= 1<<10 && n%(1<<10) == 0 {
+		return fmt.Sprintf("%d KiB", n>>10)
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
+type inlineFallbackOtherAccountsKey struct{}
+
+// ContextWithInlineFallbackOtherAccounts 标记请求是否还有其他未尝试的可调度账户
+// 用于在 Drive 不可用时选择 15 MiB 换号门槛或 200 MiB 兜底内联上限
+func ContextWithInlineFallbackOtherAccounts(ctx context.Context, hasOther bool) context.Context {
+	return context.WithValue(ctx, inlineFallbackOtherAccountsKey{}, hasOther)
+}
+
+// AsyncUploadGate 协调首轮内联的后台 Drive 上传时机：主请求收到首事件后再启动，避免与首轮 GenerateContent 争抢上行带宽
+type AsyncUploadGate struct {
+	done    chan struct{}
+	once    sync.Once
+	aborted atomic.Bool
+}
+
+// NewAsyncUploadGate 返回初始阻塞的后台上传门控
+func NewAsyncUploadGate() *AsyncUploadGate {
+	return &AsyncUploadGate{done: make(chan struct{})}
+}
+
+// Release 放行等待中的后台上传
+func (g *AsyncUploadGate) Release() {
+	g.once.Do(func() { close(g.done) })
+}
+
+// Abort 在尚未 Release 时取消等待中的后台上传，避免失败或放弃的尝试白传 Drive
+func (g *AsyncUploadGate) Abort() {
+	g.once.Do(func() {
+		g.aborted.Store(true)
+		close(g.done)
+	})
+}
+
+func (g *AsyncUploadGate) wait() bool {
+	if g == nil {
+		return true
+	}
+	<-g.done
+	return !g.aborted.Load()
+}
+
+type asyncUploadGateKey struct{}
+
+// ContextWithAsyncUploadGate 把后台上传门控挂到请求上下文，供首轮内联的后台 Drive 上传等待主请求发出并收到首事件
+func ContextWithAsyncUploadGate(ctx context.Context, gate *AsyncUploadGate) context.Context {
+	return context.WithValue(ctx, asyncUploadGateKey{}, gate)
+}
+
+func asyncUploadGateFrom(ctx context.Context) *AsyncUploadGate {
+	gate, _ := ctx.Value(asyncUploadGateKey{}).(*AsyncUploadGate)
+	return gate
+}
+
+func inlineFallbackLimit(ctx context.Context) int64 {
+	if hasOther, ok := ctx.Value(inlineFallbackOtherAccountsKey{}).(bool); ok && hasOther {
+		return inlineMediaPreferDriveBytes
+	}
+	return maxInlineMediaFallbackBytes
+}
+
+// Drive 不可用负缓存有效期：存储空间已满 15 分钟，缺少 Drive 授权 30 分钟
+const (
+	driveQuotaUnavailableTTL = 15 * time.Minute
+	driveAuthUnavailableTTL  = 30 * time.Minute
+)
+
+type driveUnavailableEntry struct {
+	account        *Account
+	authGeneration uint64
+	until          time.Time
+	quotaExceeded  bool
+}
+
+func (p *AccountPool) markDriveUnavailable(account *Account, ttl time.Duration, quotaExceeded bool) {
+	if account == nil || ttl <= 0 {
+		return
+	}
+	until := time.Now().Add(ttl)
+	p.mu.Lock()
+	if p.driveUnavailable == nil {
+		p.driveUnavailable = make(map[string]driveUnavailableEntry)
+	}
+	authGen := account.authGeneration
+	if cur, ok := p.driveUnavailable[account.ID]; !ok || cur.account != account || cur.authGeneration != authGen || until.After(cur.until) {
+		p.driveUnavailable[account.ID] = driveUnavailableEntry{account: account, authGeneration: authGen, until: until, quotaExceeded: quotaExceeded}
+	}
+	p.mu.Unlock()
+}
+
+func (p *AccountPool) clearDriveUnavailable(account *Account) {
+	if account == nil {
+		return
+	}
+	p.mu.Lock()
+	if cur, ok := p.driveUnavailable[account.ID]; ok && cur.account == account {
+		delete(p.driveUnavailable, account.ID)
+	}
+	p.mu.Unlock()
+}
+
+func (p *AccountPool) clearDriveUnavailableByID(accountID string) {
+	if p == nil {
+		return
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.driveUnavailable, accountID)
+	p.mu.Unlock()
+}
+
+func (p *AccountPool) driveUnavailableLocked(accountID string, account *Account, now time.Time) (bool, bool) {
+	if accountDriveDenied(accountID) {
+		return true, false
+	}
+	entry, ok := p.driveUnavailable[accountID]
+	if !ok {
+		return false, false
+	}
+	if account != nil && (entry.account != account || entry.authGeneration != account.authGeneration) || !now.Before(entry.until) {
+		delete(p.driveUnavailable, accountID)
+		return false, false
+	}
+	return true, entry.quotaExceeded
+}
+
+func (p *AccountPool) driveUnavailableState(accountID string, account *Account, now time.Time) (bool, bool) {
+	p.mu.Lock()
+	unavailable, quota := p.driveUnavailableLocked(accountID, account, now)
+	p.mu.Unlock()
+	return unavailable, quota
+}
+
+// RequestPrefersDrive 判断请求携带的待传 Drive 内联媒体是否包含视频或总大小超过换号门槛（15 MiB）
+func RequestPrefersDrive(contents []Content, keepImages bool) bool {
+	var total int64
+	for i := range contents {
+		for j := range contents[i].Parts {
+			blob := contents[i].Parts[j].InlineData
+			if blob == nil || keepImages && InteractionInlineMIME(blob.MIME) {
 				continue
 			}
-			key := inlineMediaKeyOf(part)
-			if !seen[key] {
-				seen[key] = true
-				keys = append(keys, key)
+			if strings.HasPrefix(strings.ToLower(blob.MIME), "video/") {
+				return true
+			}
+			total += int64(blob.Size())
+			if total > inlineMediaPreferDriveBytes {
+				return true
 			}
 		}
 	}
-	return keys
+	return false
 }
 
-// InlineMediaAccounts 按命中未过期内联附件的总字节数降序（次按附件数降序）返回候选账户列表；allowed 非空时只考虑其中的账户
+// RequestNeedsSyncDriveUpload 判断请求携带的内联附件在新账户上是否需要同步上传到 Drive
+// 可走首轮内联加后台上传的小附件（不含视频、去重后整批 ≤15 MiB 且非 keepImages 非图片）换号无同步上传等待，返回 false
+func RequestNeedsSyncDriveUpload(contents []Content, keepImages bool) bool {
+	var seen map[inlineMediaKey]struct{}
+	var total int64
+	for i := range contents {
+		for j := range contents[i].Parts {
+			part := contents[i].Parts[j]
+			blob := part.InlineData
+			if blob == nil || keepImages && InteractionInlineMIME(blob.MIME) {
+				continue
+			}
+			if keepImages {
+				return true
+			}
+			if strings.HasPrefix(strings.ToLower(blob.MIME), "video/") {
+				return true
+			}
+			if seen == nil {
+				seen = make(map[inlineMediaKey]struct{})
+			}
+			key := inlineMediaKeyOf(part)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			total += int64(blob.Size())
+			if total > DirectInlineMediaMaxBytes {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// accountDriveDenied 非阻塞查询账户常驻页面缓存中已知的无 Drive 授权状态
+func accountDriveDenied(accountID string) bool {
+	worker := pageWorker(accountID)
+	if worker == nil {
+		return false
+	}
+	switch page := worker.current().(type) {
+	case *goWAARuntime:
+		denied, known := page.driveDeniedFast()
+		return known && denied
+	case camoufoxRuntime:
+		return page.driveDenied(context.Background())
+	}
+	return false
+}
+
+// readBoundedInlineMedia 按上限读取待回退内联发送的媒体数据，超限时立即停读并返回 tooLarge=true
+func readBoundedInlineMedia(reader io.ReadSeeker, knownSize int64, limit int64) ([]byte, bool, error) {
+	if knownSize > limit {
+		return nil, true, nil
+	}
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return nil, false, err
+	}
+	var buf bytes.Buffer
+	if knownSize > 0 {
+		buf.Grow(int(knownSize) + 1)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(reader, limit+1)); err != nil {
+		return nil, false, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, true, nil
+	}
+	return buf.Bytes(), false, nil
+}
+
+// inlineMediaKey 以 MIME、内容的 SHA-256 摘要与请求给出的文件名标识一个内联附件
+type inlineMediaKey struct {
+	mime   string
+	sha256 string
+	name   string
+}
+
+func inlineMediaKeyOf(part Part) inlineMediaKey {
+	digest := part.InlineData.SHA256()
+	return inlineMediaKey{mime: part.InlineData.MIME, sha256: base64.StdEncoding.EncodeToString(digest[:]), name: part.DisplayName}
+}
+
+// InlineMediaAccounts 按命中未过期内联附件的总字节数降序（次按附件数降序）返回候选账户列表；allowed 非 nil 时只考虑其中的账户（空切片返回 nil）
 func (p *AccountPool) InlineMediaAccounts(contents []Content, allowed []string) []string {
-	keys := make(map[InlineMediaKey]int64)
+	keys := make(map[inlineMediaKey]int64)
 	for _, content := range contents {
 		for _, part := range content.Parts {
 			if part.InlineData != nil {
 				key := inlineMediaKeyOf(part)
 				if _, seen := keys[key]; !seen {
-					keys[key] = int64(len(part.InlineData.Data))
+					keys[key] = int64(part.InlineData.Size())
 				}
 			}
 		}
@@ -1752,18 +1971,18 @@ func (p *AccountPool) InlineMediaAccounts(contents []Content, allowed []string) 
 		}
 		var hitBytes int64
 		hits := 0
-		var seen map[InlineMediaKey]struct{}
+		var seen map[inlineMediaKey]struct{}
 		for _, binding := range account.runtime.Resources {
 			if binding.Kind != "inline-media" || !binding.expiresAt().After(now) {
 				continue
 			}
-			key := InlineMediaKey{MIME: binding.MIME, SHA256: binding.SHA256, Name: binding.DisplayName}
+			key := inlineMediaKey{mime: binding.MIME, sha256: binding.SHA256, name: binding.DisplayName}
 			size, want := keys[key]
 			if !want {
 				continue
 			}
 			if seen == nil {
-				seen = make(map[InlineMediaKey]struct{}, len(keys))
+				seen = make(map[inlineMediaKey]struct{}, len(keys))
 			}
 			if _, dup := seen[key]; dup {
 				continue
@@ -1793,7 +2012,7 @@ func (p *AccountPool) InlineMediaAccounts(contents []Content, allowed []string) 
 }
 
 // claimInlineMedia 在当前账户已上传且未到期的内联附件中查找 keys 并刷新命中项的使用时间，返回命中的文件与已到期待删除的附件
-func (l *AccountLease) claimInlineMedia(ctx context.Context, keys []InlineMediaKey, busy func(string) bool) (map[InlineMediaKey]FileRef, []string, error) {
+func (l *AccountLease) claimInlineMedia(ctx context.Context, keys []inlineMediaKey, busy func(string) bool) (map[inlineMediaKey]FileRef, []string, error) {
 	l.operation.Lock()
 	defer l.operation.Unlock()
 	if l.released {
@@ -1801,20 +2020,20 @@ func (l *AccountLease) claimInlineMedia(ctx context.Context, keys []InlineMediaK
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
-	wanted := make(map[InlineMediaKey]bool, len(keys))
+	wanted := make(map[inlineMediaKey]bool, len(keys))
 	for _, key := range keys {
 		wanted[key] = true
 	}
-	var found map[InlineMediaKey]FileRef
+	var found map[inlineMediaKey]FileRef
 	var expired []string
 	_, err := l.pool.updateRuntimeContext(ctx, l.account.ID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
-		found, expired = make(map[InlineMediaKey]FileRef, len(keys)), nil
+		found, expired = make(map[inlineMediaKey]FileRef, len(keys)), nil
 		now := time.Now().UTC()
 		for id, binding := range runtimeState.Resources {
 			if binding.Kind != "inline-media" {
 				continue
 			}
-			key := InlineMediaKey{MIME: binding.MIME, SHA256: binding.SHA256, Name: binding.DisplayName}
+			key := inlineMediaKey{mime: binding.MIME, sha256: binding.SHA256, name: binding.DisplayName}
 			if !binding.expiresAt().After(now) {
 				if !busy(id) {
 					expired = append(expired, id)
@@ -1895,15 +2114,14 @@ func (s *PooledService) reclaimExpiredResources(ctx context.Context, accountID s
 	return errors.Join(copies.cleanup(leaseCtx), lease.Release())
 }
 
-// inlineMediaBinding 是一个待记录到账户资源的已上传内联附件
 type inlineMediaBinding struct {
 	file FileRef
-	key  InlineMediaKey
+	key  inlineMediaKey
 	size int64
 }
 
 // bindInlineMediaAccount 把上传到 account 的内联附件记录到账户资源，account 已不是池中当前实例时返回 ErrAccountNotFound
-func (p *AccountPool) bindInlineMediaAccount(ctx context.Context, account *Account, file FileRef, key InlineMediaKey, size int64) error {
+func (p *AccountPool) bindInlineMediaAccount(ctx context.Context, account *Account, file FileRef, key inlineMediaKey, size int64) error {
 	return p.bindInlineMediaBatchAccount(ctx, account, []inlineMediaBinding{{file: file, key: key, size: size}})
 }
 
@@ -1926,7 +2144,7 @@ func (p *AccountPool) bindInlineMediaBatchAccount(ctx context.Context, account *
 				continue
 			}
 			runtimeState.Resources[item.file.ID] = ResourceBinding{
-				Kind: "inline-media", Name: item.file.Name, MIME: item.file.MIME, Size: item.size, SHA256: item.key.SHA256, CreatedAt: now, UsedAt: now, DisplayName: item.key.Name,
+				Kind: "inline-media", Name: item.file.Name, MIME: item.file.MIME, Size: item.size, SHA256: item.key.sha256, CreatedAt: now, UsedAt: now, DisplayName: item.key.name,
 			}
 			changed = true
 		}
@@ -1935,7 +2153,7 @@ func (p *AccountPool) bindInlineMediaBatchAccount(ctx context.Context, account *
 	return err
 }
 
-// inlineMediaUploadConcurrency 是单次请求并发上传 Drive 内联附件的上限，对齐官网多图现场峰值并发 12
+// inlineMediaUploadConcurrency 是单次请求并发上传 Drive 附件的上限，对齐官网多图现场峰值并发
 const inlineMediaUploadConcurrency = 12
 
 // driveUploadHTTPStatus 返回 DriveUpload 错误的 HTTP 状态码，非 DriveUpload 错误时返回 0
@@ -1975,231 +2193,294 @@ func (s *PooledService) inlineMediaBusy(id string) bool {
 	return s.inlineMediaUses[id] > 0
 }
 
-type uploadJob struct {
-	key  InlineMediaKey
+type inlineMediaUploadJob struct {
+	key  inlineMediaKey
 	name string
 	blob *Blob
 }
 
-func canDirectInlineMedia(jobs []uploadJob) bool {
-	if len(jobs) == 0 {
+// canAsyncInlineDriveUpload 判断一批未命中缓存的附件是否适合首轮内联发出并后台上传到 Drive
+func canAsyncInlineDriveUpload(pending []inlineMediaUploadJob, pendingBytes int64) bool {
+	if len(pending) == 0 || pendingBytes > DirectInlineMediaMaxBytes {
 		return false
 	}
-	var totalBytes int64
-	for _, job := range jobs {
-		if job.blob == nil {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(job.blob.MIME), "video/") {
+	for _, job := range pending {
+		if job.blob != nil && strings.HasPrefix(strings.ToLower(job.blob.MIME), "video/") {
 			return false
 		}
-		totalBytes += int64(len(job.blob.Data))
 	}
-	return totalBytes <= directInlineMediaMaxBytes
+	return true
 }
 
-// uploadInlineJob 经 doInlineUpload 合并同账户同附件并发上传，自动处理 401/404 缓存刷新重试与取消孤儿文件回收；
-// checkImage 为 true 时并行发出页面侧 CheckImage（Case 3 同步上传使用，Case 2 无租约后台预热跳过）；
-// 本函数不写盘绑定，由调用方在批次完成后统一调用 bindOrCleanupInlineJobs 幂等批量落盘。
-func (s *PooledService) uploadInlineJob(
-	ctx context.Context,
-	drive DriveTransport,
-	targetID string,
-	targetAccount *Account,
-	targetAuthGen uint64,
-	state *driveUploadState,
-	job uploadJob,
-	checkImage bool,
-) (FileRef, error) {
-	return s.client.doInlineUpload(ctx, targetID, targetAccount, job.key, func(flightCtx context.Context) (FileRef, error) {
-		if checkImage {
-			cancelCheck := s.client.checkImageAsync(flightCtx, targetID, job.blob)
-			defer cancelCheck()
-		}
-		useToken, useFolder := state.resolve(s.client, targetID, targetAccount, targetAuthGen)
-		req := UploadRequest{
-			AccountID: targetID,
-			Name:      job.name,
-			MIME:      job.blob.MIME,
-			Size:      int64(len(job.blob.Data)),
-			Reader:    bytes.NewReader(job.blob.Data),
-			Folder:    useFolder,
-		}
-		uploaded, err := drive.UploadDrive(flightCtx, targetID, useToken, req)
-		usedToken := useToken
-		if err != nil {
-			retryToken, retryFolder, retry, refreshErr := s.client.refreshForRetry(flightCtx, targetID, targetAccount, targetAuthGen, state, err, useToken, useFolder)
-			if refreshErr != nil {
-				return FileRef{}, refreshErr
-			}
-			if retry {
-				req.Reader, req.Folder, usedToken = bytes.NewReader(job.blob.Data), retryFolder, retryToken
-				uploaded, err = drive.UploadDrive(flightCtx, targetID, retryToken, req)
-			}
-		}
-		if err != nil {
-			return FileRef{}, err
-		}
-		if flightCtx.Err() != nil {
-			if uploaded.ID != "" {
-				cleanupCtx, cancel := context.WithTimeout(contextWithFlightAccount(context.WithoutCancel(flightCtx), targetAccount), driveCleanupTimeout)
-				defer cancel()
-				if delErr := s.client.deleteDriveFile(cleanupCtx, targetID, usedToken, uploaded.ID); delErr != nil && !driveFileNotFound(delErr, "DriveDelete") {
-					slog.Warn("回收未绑定内联附件失败", "account", targetID, "file", uploaded.ID, "error", delErr)
-				}
-			}
-			return FileRef{}, flightCtx.Err()
-		}
-		return uploaded, nil
-	})
-}
-
-// bindOrCleanupInlineJobs 在单次运行状态事务中幂等批量绑定已上传内联附件；若落盘绑定失败则并发回收孤儿 Drive 文件
-func (s *PooledService) bindOrCleanupInlineJobs(
-	ctx context.Context,
-	targetID string,
-	targetAccount *Account,
-	targetAuthGen uint64,
-	state *driveUploadState,
-	bindings []inlineMediaBinding,
-) error {
-	if len(bindings) == 0 {
-		return nil
+// lookupBoundInlineMedia 检查账户资源缓存中是否已存在未到期的同内容内联附件绑定
+func (p *AccountPool) lookupBoundInlineMedia(account *Account, key inlineMediaKey) (FileRef, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if current := p.byID[account.ID]; current != account {
+		return FileRef{}, false
 	}
-	bindErr := s.pool.bindInlineMediaBatchAccount(context.WithoutCancel(ctx), targetAccount, bindings)
-	if bindErr == nil {
-		return nil
-	}
-	orphanToken, _ := state.resolve(s.client, targetID, targetAccount, targetAuthGen)
-	var orphanWG sync.WaitGroup
-	orphanSem := make(chan struct{}, min(len(bindings), inlineMediaUploadConcurrency))
-	for _, item := range bindings {
-		if item.file.ID == "" {
+	now := time.Now().UTC()
+	for id, binding := range account.runtime.Resources {
+		if binding.Kind != "inline-media" || !binding.expiresAt().After(now) {
 			continue
 		}
-		orphanWG.Go(func() {
-			orphanSem <- struct{}{}
-			defer func() { <-orphanSem }()
-			cleanupCtx, cancel := context.WithTimeout(contextWithFlightAccount(context.WithoutCancel(ctx), targetAccount), driveCleanupTimeout)
-			defer cancel()
-			if delErr := s.client.deleteDriveFile(cleanupCtx, targetID, orphanToken, item.file.ID); delErr != nil && !driveFileNotFound(delErr, "DriveDelete") {
-				slog.Warn("回收未绑定内联附件失败", "account", targetID, "file", item.file.ID, "error", delErr)
-			}
-		})
+		if binding.MIME == key.mime && binding.SHA256 == key.sha256 && binding.DisplayName == key.name {
+			return FileRef{ID: id, Name: binding.Name, MIME: binding.MIME}, true
+		}
 	}
-	orphanWG.Wait()
-	return bindErr
+	return FileRef{}, false
 }
 
-// prewarmInlineMediaAsync 脱离请求租约在后台预热上传小内联附件到目标账户 Drive，通过 doInlineUpload 与并发/后续请求共享去重与 401/404 自动刷新重试，上传完成后统一幂等批量绑定落盘
-func (s *PooledService) prewarmInlineMediaAsync(
-	parentCtx context.Context,
+// uploadAndBindInlineMedia 并发上传 pending 到 targetAccount 的 Drive（同账户同内容在途去重）并批量写入绑定
+// background 为真时在上传前按官网先后发出页面 CheckImage RPC；取消或绑定失败时回收已上传的孤儿文件
+func (s *PooledService) uploadAndBindInlineMedia(
+	opCtx context.Context,
+	targetID string,
 	targetAccount *Account,
 	targetAuthGen uint64,
-	jobs []uploadJob,
-	initialToken string,
-) {
-	if targetAccount == nil || len(jobs) == 0 {
-		return
+	state *driveUploadState,
+	pending []inlineMediaUploadJob,
+	summary *uploadFailureSummary,
+	background bool,
+) (map[inlineMediaKey]FileRef, []string, int, error) {
+	type uploadResult struct {
+		index int
+		file  FileRef
+		err   error
 	}
 	drive, ok := s.client.transport.(DriveTransport)
 	if !ok {
-		return
-	}
-	targetID := targetAccount.ID
-	if !s.pool.isCurrentAccount(targetAccount) || s.client.isDriveAuthMissingFor(targetID, targetAccount, targetAuthGen) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(contextWithFlightAccount(context.WithoutCancel(parentCtx), targetAccount), 2*time.Minute)
-	defer cancel()
-
-	s.client.prewarmDriveUpload(ctx, targetID)
-	startDiscovery := func() { s.client.startDriveDiscoveryAsync(ctx, targetAccount) }
-
-	token := initialToken
-	if token == "" {
-		token = s.client.cachedDriveTokenFor(targetID, targetAccount, targetAuthGen)
-	}
-	if token == "" {
-		if pageTok, at := pageCachedDriveToken(targetID); pageTok != "" {
-			s.client.storeDriveTokenFor(targetID, targetAccount, targetAuthGen, pageTok, at)
-			token = pageTok
+		err := fmt.Errorf("transport does not support Drive")
+		if summary != nil {
+			summary.add(err, opCtx.Err() != nil)
 		}
+		return nil, nil, 0, err
 	}
-	tokenFromCache := token != ""
-	folder := s.client.cachedAppFolderFor(targetID, targetAccount, targetAuthGen)
-	folderFromCache := folder != ""
-	if folderFromCache {
-		startDiscovery()
-	}
-
-	if folder == "" || token == "" {
-		lookupCtx, cancelLookup := context.WithCancel(ctx)
-		var lookup sync.WaitGroup
-		var tokenErr, folderErr error
-		if folder == "" {
-			lookup.Go(func() {
-				var err error
-				folder, err = s.client.fetchAppFolderFor(lookupCtx, targetID, targetAccount, targetAuthGen, startDiscovery)
-				if err != nil {
-					folderErr = err
-					cancelLookup()
-				}
-			})
-		}
-		if token == "" {
-			var err error
-			token, err = s.client.fetchDriveTokenFor(lookupCtx, targetID, targetAccount, targetAuthGen)
-			if err != nil {
-				tokenErr = err
-				cancelLookup()
-			}
-		}
-		lookup.Wait()
-		cancelLookup()
-		if tokenErr != nil || folderErr != nil || token == "" || folder == "" {
-			return
-		}
-	}
-
-	state := &driveUploadState{token: token, folder: folder, tokenFromCache: tokenFromCache, folderFromCache: folderFromCache}
-	uploaded := make([]FileRef, len(jobs))
-	sem := make(chan struct{}, min(len(jobs), inlineMediaUploadConcurrency))
-	var group sync.WaitGroup
-	for index, job := range jobs {
-		group.Go(func() {
+	uploadCtx, cancelUploads := context.WithCancel(opCtx)
+	resultChannel := make(chan uploadResult, len(pending))
+	sem := make(chan struct{}, min(len(pending), inlineMediaUploadConcurrency))
+	for index, job := range pending {
+		go func(index int, job inlineMediaUploadJob) {
 			select {
 			case sem <- struct{}{}:
-			case <-ctx.Done():
+			case <-uploadCtx.Done():
+				resultChannel <- uploadResult{index: index, err: uploadCtx.Err()}
 				return
 			}
 			defer func() { <-sem }()
-			file, err := s.uploadInlineJob(ctx, drive, targetID, targetAccount, targetAuthGen, state, job, false)
-			if err == nil && file.ID != "" {
-				uploaded[index] = file
-			}
-		})
+			file, err := s.client.doInlineUpload(uploadCtx, targetID, targetAccount, job.key, func(flightCtx context.Context) (FileRef, error) {
+				if existing, ok := s.pool.lookupBoundInlineMedia(targetAccount, job.key); ok {
+					return existing, nil
+				}
+				if background {
+					s.client.checkImage(flightCtx, targetID, job.blob)
+				} else {
+					cancelCheck := s.client.checkImageAsync(flightCtx, targetID, job.blob)
+					defer cancelCheck()
+				}
+				useToken, useFolder := state.resolve(s.client, targetID, targetAccount, targetAuthGen)
+				rawB64 := job.blob.RawBase64()
+				req := UploadRequest{
+					AccountID: targetID,
+					Name:      job.name,
+					MIME:      job.blob.MIME,
+					Size:      int64(job.blob.Size()),
+					Reader:    job.blob.NewReader(),
+					RawBase64: rawB64,
+					Folder:    useFolder,
+				}
+				uploaded, err := drive.UploadDrive(flightCtx, targetID, useToken, req)
+				usedToken := useToken
+				if err != nil {
+					retryToken, retryFolder, retry, refreshErr := s.client.refreshForRetry(flightCtx, targetID, targetAccount, targetAuthGen, state, err, useToken, useFolder)
+					if refreshErr != nil {
+						return FileRef{}, refreshErr
+					}
+					if retry {
+						req.Reader, req.Folder, usedToken = job.blob.NewReader(), retryFolder, retryToken
+						uploaded, err = drive.UploadDrive(flightCtx, targetID, retryToken, req)
+					}
+				}
+				if err != nil {
+					return FileRef{}, err
+				}
+				s.pool.clearDriveUnavailable(targetAccount)
+				cleanupOrphan := func() {
+					if uploaded.ID == "" {
+						return
+					}
+					cleanupCtx, cancel := context.WithTimeout(contextWithFlightAccount(context.WithoutCancel(flightCtx), targetAccount), driveCleanupTimeout)
+					defer cancel()
+					if delErr := s.client.deleteDriveFile(cleanupCtx, targetID, usedToken, uploaded.ID); delErr != nil && !driveFileNotFound(delErr, "DriveDelete") {
+						slog.Warn("回收未绑定内联附件失败", "account", targetID, "file", uploaded.ID, "error", delErr)
+					}
+				}
+				if flightCtx.Err() != nil {
+					cleanupOrphan()
+					return FileRef{}, flightCtx.Err()
+				}
+				return uploaded, nil
+			})
+			resultChannel <- uploadResult{index: index, file: file, err: err}
+		}(index, job)
 	}
-	group.Wait()
-
-	bindings := make([]inlineMediaBinding, 0, len(jobs))
-	for index, file := range uploaded {
-		if file.ID == "" {
+	results := make([]uploadResult, len(pending))
+	for range pending {
+		result := <-resultChannel
+		results[result.index] = result
+		if result.err != nil {
+			cancelUploads()
+		}
+	}
+	cancelUploads()
+	var failures GroupedErrors
+	var canceledErr error
+	callerCanceled := opCtx.Err() != nil
+	bindings := make([]inlineMediaBinding, 0, len(pending))
+	boundIndices := make([]int, 0, len(pending))
+	for index, result := range results {
+		if result.err != nil {
+			summary.add(result.err, callerCanceled)
+			if !callerCanceled && errors.Is(result.err, context.Canceled) {
+				if canceledErr == nil {
+					canceledErr = result.err
+				}
+				continue
+			}
+			failures.Add("", result.err)
 			continue
 		}
-		job := jobs[index]
-		bindings = append(bindings, inlineMediaBinding{file: file, key: job.key, size: int64(len(job.blob.Data))})
+		job := pending[index]
+		bindings = append(bindings, inlineMediaBinding{file: result.file, key: job.key, size: int64(job.blob.Size())})
+		boundIndices = append(boundIndices, index)
 	}
-	if bindErr := s.bindOrCleanupInlineJobs(ctx, targetID, targetAccount, targetAuthGen, state, bindings); bindErr != nil {
-		slog.Warn("后台预热绑定内联附件失败", "account", targetID, "error", bindErr)
+	uploadedFiles := make(map[inlineMediaKey]FileRef, len(boundIndices))
+	boundIDs := make([]string, 0, len(boundIndices))
+	uploadedCount := 0
+	if len(bindings) > 0 {
+		if bindErr := s.pool.bindInlineMediaBatchAccount(context.WithoutCancel(opCtx), targetAccount, bindings); bindErr != nil {
+			orphanToken, _ := state.resolve(s.client, targetID, targetAccount, targetAuthGen)
+			var orphanWG sync.WaitGroup
+			orphanSem := make(chan struct{}, min(len(bindings), inlineMediaUploadConcurrency))
+			for _, item := range bindings {
+				if item.file.ID == "" {
+					continue
+				}
+				orphanWG.Go(func() {
+					orphanSem <- struct{}{}
+					defer func() { <-orphanSem }()
+					cleanupCtx, cancel := context.WithTimeout(contextWithFlightAccount(context.WithoutCancel(opCtx), targetAccount), driveCleanupTimeout)
+					defer cancel()
+					if delErr := s.client.deleteDriveFile(cleanupCtx, targetID, orphanToken, item.file.ID); delErr != nil && !driveFileNotFound(delErr, "DriveDelete") {
+						slog.Warn("回收未绑定内联附件失败", "account", targetID, "file", item.file.ID, "error", delErr)
+					}
+				})
+			}
+			orphanWG.Wait()
+			failures.Add("", bindErr)
+			summary.add(bindErr, callerCanceled)
+		} else {
+			for _, index := range boundIndices {
+				job := pending[index]
+				file := results[index].file
+				uploadedFiles[job.key] = file
+				boundIDs = append(boundIDs, file.ID)
+				uploadedCount++
+			}
+		}
 	}
+	if len(failures) == 0 && canceledErr != nil {
+		failures.Add("", canceledErr)
+	}
+	return uploadedFiles, boundIDs, uploadedCount, failures.Join(nil)
+}
+
+// startBackgroundInlineMediaUpload 等待 gate 放行后，在不持有请求租约的后台协程中上传小附件并登记缓存
+// 按官网顺序执行 GetAppFolder/GenerateAccessToken -> CheckImage -> Drive discovery/上传
+// 缓存未命中时的前两步经页面 SendPageRPC 发出，整轮受 inlineAsyncUploadTimeout 约束
+func (s *PooledService) startBackgroundInlineMediaUpload(
+	gate *AsyncUploadGate,
+	targetAccount *Account,
+	targetAuthGen uint64,
+	pageToken string,
+	pageTokenAt time.Time,
+	pending []inlineMediaUploadJob,
+) {
+	if _, ok := s.client.transport.(DriveTransport); !ok || len(pending) == 0 {
+		return
+	}
+	jobs := slices.Clone(pending)
+	targetID := targetAccount.ID
+	s.asyncInlineUploads.Add(1)
+	go func() {
+		defer s.asyncInlineUploads.Done()
+		if !gate.wait() || !s.pool.isCurrentAccount(targetAccount) {
+			return
+		}
+		bgCtx, cancel := context.WithTimeout(contextWithFlightAccount(context.Background(), targetAccount), inlineAsyncUploadTimeout)
+		defer cancel()
+		token := pageToken
+		if token != "" {
+			s.client.storeDriveTokenFor(targetID, targetAccount, targetAuthGen, token, pageTokenAt)
+		} else {
+			token = s.client.cachedDriveTokenFor(targetID, targetAccount, targetAuthGen)
+		}
+		tokenFromCache := token != ""
+		folder := s.client.cachedAppFolderFor(targetID, targetAccount, targetAuthGen)
+		folderFromCache := folder != ""
+		s.client.prewarmDriveUpload(bgCtx, targetID)
+		var err, folderErr error
+		if folder == "" || token == "" {
+			lookupCtx, cancelLookup := context.WithCancel(bgCtx)
+			var lookup sync.WaitGroup
+			if folder == "" {
+				lookup.Go(func() {
+					folder, folderErr = s.client.fetchAppFolderFor(lookupCtx, targetID, targetAccount, targetAuthGen, nil)
+					if folderErr != nil {
+						cancelLookup()
+					}
+				})
+			}
+			if token == "" {
+				token, err = s.client.fetchDriveTokenFor(lookupCtx, targetID, targetAccount, targetAuthGen)
+				if err != nil {
+					cancelLookup()
+				}
+			}
+			lookup.Wait()
+			cancelLookup()
+			if err != nil || folderErr != nil {
+				joined := errors.Join(err, folderErr)
+				if driveAuthorizationMissing(joined) {
+					s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+				} else if DefinitiveAuthenticationFailure(joined) {
+					s.client.InvalidateDriveCache(targetID)
+				}
+				slog.Debug("内联附件处理失败", "account", targetID, "background", true, "error", joined)
+				return
+			}
+		}
+		state := &driveUploadState{token: token, folder: folder, tokenFromCache: tokenFromCache, folderFromCache: folderFromCache}
+		var summary uploadFailureSummary
+		_, _, _, uploadErr := s.uploadAndBindInlineMedia(bgCtx, targetID, targetAccount, targetAuthGen, state, jobs, &summary, true)
+		if uploadErr != nil {
+			if summary.allAuthMissing() {
+				s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+			} else if summary.allQuotaExceeded() {
+				s.pool.markDriveUnavailable(targetAccount, driveQuotaUnavailableTTL, true)
+			} else if summary.authErr != nil {
+				s.client.InvalidateDriveCache(targetID)
+			}
+			slog.Debug("内联附件处理失败", "account", targetID, "background", true, "error", uploadErr)
+		}
+	}()
 }
 
 // UploadInlineMediaToLease 把内联附件改写为目标账户 Drive 文件的引用
 // keepImages 为真时 CreateInteractionStream 可内联的图片保持内联
 // 同一账户已上传过的相同内容直接引用；闲置超过 inlineMediaIdle 的旧文件在本次请求结束时删除
-// 未命中缓存且 <= DirectInlineMediaMaxBytes 的非视频附件走 0ms 快速内联直传并脱离租约在后台预热上传 Drive
-// Drive 存储空间已满或未授权时没有上传成功的附件保持内联，keepImages 为真时只接受内联图片，存储满仍返回上传错误
+// 未命中缓存且满足小附件阈值时首轮保持内联发出并在后台上传登记缓存，后续轮次命中缓存引用 Drive
+// Drive 存储空间已满或缺少授权时：允许内联回退的附件保持内联，keepImages 为真且含非图片附件或超限时返回 InlineMediaDriveRequiredError
 func (s *PooledService) UploadInlineMediaToLease(
 	ctx context.Context,
 	target *AccountLease,
@@ -2218,20 +2499,13 @@ func (s *PooledService) UploadInlineMediaToLease(
 	}
 	rewritten := cloneContentsForFileCopies(contents)
 	targetID := target.Account().ID
-	targetAccount := target.Account()
-	targetAuthGen := target.AuthGeneration()
 	targetCtx := ContextWithAccountLease(ctx, target)
 	type partIndex struct {
 		content int
 		part    int
 	}
-	type uploadResult struct {
-		index int
-		file  FileRef
-		err   error
-	}
-	parts := make(map[InlineMediaKey][]partIndex)
-	jobs := make([]uploadJob, 0)
+	parts := make(map[inlineMediaKey][]partIndex)
+	jobs := make([]inlineMediaUploadJob, 0)
 	mediaIndex := 0
 	for contentIndex := range rewritten {
 		for index := range rewritten[contentIndex].Parts {
@@ -2239,21 +2513,18 @@ func (s *PooledService) UploadInlineMediaToLease(
 			if part.InlineData == nil || keepImages && InteractionInlineMIME(part.InlineData.MIME) {
 				continue
 			}
-			if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
+			if part.InlineData.MIME == "" || part.InlineData.Empty() {
 				return nil, nil, errors.Join(fmt.Errorf("%w: inline data 缺少 MIME 或数据", ErrInvalidArgument), temporary.Cleanup())
 			}
 			mediaIndex++
 			key := inlineMediaKeyOf(*part)
 			if _, seen := parts[key]; !seen {
-				jobs = append(jobs, uploadJob{key: key, name: cmp.Or(key.Name, fmt.Sprintf("inline-media-%d", mediaIndex)), blob: part.InlineData})
+				jobs = append(jobs, inlineMediaUploadJob{key: key, name: cmp.Or(key.name, fmt.Sprintf("inline-media-%d", mediaIndex)), blob: part.InlineData})
 			}
 			parts[key] = append(parts[key], partIndex{content: contentIndex, part: index})
 		}
 	}
-	if len(jobs) == 0 {
-		return rewritten, temporary, nil
-	}
-	keys := make([]InlineMediaKey, len(jobs))
+	keys := make([]inlineMediaKey, len(jobs))
 	for index, job := range jobs {
 		keys[index] = job.key
 	}
@@ -2266,7 +2537,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		used = append(used, file.ID)
 		temporary.reused = append(temporary.reused, file)
 	}
-	pending := slices.DeleteFunc(slices.Clone(jobs), func(job uploadJob) bool {
+	pending := slices.DeleteFunc(slices.Clone(jobs), func(job inlineMediaUploadJob) bool {
 		_, claimed := files[job.key]
 		return claimed
 	})
@@ -2282,12 +2553,16 @@ func (s *PooledService) UploadInlineMediaToLease(
 			}
 			for _, index := range indexes {
 				part := &rewritten[index.content].Parts[index.part]
+				inlineFile := file
+				if part.InlineData != nil {
+					inlineFile.inlineSHA256 = part.InlineData.SHA256()
+					inlineFile.inlineMIME = part.InlineData.MIME
+				}
 				part.InlineData = nil
-				part.File = &file
+				part.File = &inlineFile
 			}
 		}
 	}
-	// Case 1: 全部内联附件均命中本账户 Drive 缓存
 	if len(pending) == 0 {
 		for _, id := range expired {
 			temporary.copies = append(temporary.copies, temporaryDriveCopy{id: id, bound: true})
@@ -2299,11 +2574,25 @@ func (s *PooledService) UploadInlineMediaToLease(
 		replaceUploaded()
 		return rewritten, temporary, nil
 	}
+	var pendingBytes int64
+	for _, job := range pending {
+		pendingBytes += int64(job.blob.Size())
+	}
+	fallbackLimit := inlineFallbackLimit(ctx)
+	allowInlineFallback := !keepImages && pendingBytes <= fallbackLimit
+	driveRequiredErr := func(quotaExceeded bool) error {
+		return &InlineMediaDriveRequiredError{
+			SizeBytes:         pendingBytes,
+			InlineLimit:       fallbackLimit,
+			QuotaExceeded:     quotaExceeded,
+			InlineUnsupported: keepImages,
+		}
+	}
 	var token, folder string
 	var tokenAt time.Time
 	var folderErr error
 	last := len(rewritten) - 1
-	staged := slices.DeleteFunc(slices.Clone(pending), func(job uploadJob) bool {
+	staged := slices.DeleteFunc(slices.Clone(pending), func(job inlineMediaUploadJob) bool {
 		return rewritten[last].Role != RoleUser || !slices.ContainsFunc(parts[job.key], func(index partIndex) bool { return index.content == last })
 	})
 	runs, _ := s.client.protected.(PageRunsProtectedTransport)
@@ -2331,9 +2620,14 @@ func (s *PooledService) UploadInlineMediaToLease(
 	countTokens := func(ctx context.Context, body []byte) ([]byte, error) {
 		return s.client.readRPC(issuedByPage(ctx), "CountTokens", targetID, body)
 	}
+	countTokensParts := func(ctx context.Context, bodyParts [][]byte) ([]byte, error) {
+		return s.client.readRPCParts(issuedByPage(ctx), "CountTokens", targetID, bodyParts)
+	}
 	// inlineOnPage 在附件内联时由页面发出 inlined 的伴随 CountTokens：已占用页面时立即发，账户页面全忙时在租约取得页面后发
 	inlineOnPage := func() {
 		switch {
+		case pageRuntime != nil:
+			pageRuntime.inlinedWith(targetCtx, rerun, makeInlineFiles(), countTokens, countTokensParts)
 		case uploader != nil:
 			uploader.inlined(targetCtx, rerun, makeInlineFiles(), countTokens)
 		case deferredPage && len(staged) > 0:
@@ -2341,7 +2635,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 			worker.deferOnPage(targetCtx, target, func(pageCtx context.Context, page workerRuntime) {
 				if rt, ok := page.(*goWAARuntime); ok {
 					rt.beforeUploadNonBlocking(pageCtx, rerun)
-					rt.inlined(pageCtx, rerun, inline, countTokens)
+					rt.inlinedWith(pageCtx, rerun, inline, countTokens, countTokensParts)
 				} else if up, ok := page.(pageUploader); ok {
 					up.beforeUpload(pageCtx, rerun)
 					up.inlined(pageCtx, rerun, inline, countTokens)
@@ -2349,13 +2643,20 @@ func (s *PooledService) UploadInlineMediaToLease(
 			})
 		}
 	}
-	pageDenied := false
 	switch {
 	case uploader != nil && pageRuntime == nil:
 		if len(staged) > 0 {
 			token = uploader.beforeUpload(targetCtx, rerun)
 		}
-		pageDenied = uploader.driveDenied(targetCtx)
+		if uploader.driveDenied(targetCtx) {
+			if !allowInlineFallback {
+				return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
+			}
+			temporary.release = s.useInlineMedia(used)
+			replaceUploaded()
+			inlineOnPage()
+			return rewritten, temporary, nil
+		}
 	case pageRuntime != nil:
 		if len(staged) > 0 {
 			pageRuntime.beforeUploadNonBlocking(targetCtx, rerun)
@@ -2367,51 +2668,64 @@ func (s *PooledService) UploadInlineMediaToLease(
 			}
 		}
 		if known && denied {
-			pageDenied = true
-		} else {
-			token, tokenAt = pageRuntime.pageTokenEntry()
-			if token == "" {
-				if current, ok := worker.current().(*goWAARuntime); ok {
-					token, tokenAt = current.pageTokenEntry()
-				}
+			if !allowInlineFallback {
+				return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
+			}
+			temporary.release = s.useInlineMedia(used)
+			replaceUploaded()
+			inlineOnPage()
+			return rewritten, temporary, nil
+		}
+		token, tokenAt = pageRuntime.pageTokenEntry()
+		if token == "" {
+			if current, ok := worker.current().(*goWAARuntime); ok {
+				token, tokenAt = current.pageTokenEntry()
 			}
 		}
 	case deferredPage:
 		if current, ok := worker.current().(*goWAARuntime); ok {
 			if denied, known := current.driveDeniedFast(); known && denied {
-				pageDenied = true
-			} else {
-				token, tokenAt = current.pageTokenEntry()
+				if !allowInlineFallback {
+					return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
+				}
+				temporary.release = s.useInlineMedia(used)
+				replaceUploaded()
+				inlineOnPage()
+				return rewritten, temporary, nil
 			}
+			token, tokenAt = current.pageTokenEntry()
 		}
 	}
 	if err := targetCtx.Err(); err != nil {
 		return nil, nil, errors.Join(err, temporary.Cleanup())
 	}
-	driveDenied := pageDenied || s.client.isDriveAuthMissingFor(targetID, targetAccount, targetAuthGen)
-	if !driveDenied && token != "" {
-		s.client.storeDriveTokenFor(targetID, targetAccount, targetAuthGen, token, tokenAt)
-	}
-
-	// Case 2: 快速直传内联双引擎（未命中且 <= DirectInlineMediaMaxBytes 的非视频 GenerateContent 附件，或账户缺少 Drive 授权）
-	if (!keepImages && canDirectInlineMedia(pending)) || driveDenied {
-		if !driveDenied {
-			for _, id := range expired {
-				temporary.copies = append(temporary.copies, temporaryDriveCopy{id: id, token: token, bound: true})
-			}
+	targetAccount := target.Account()
+	targetAuthGen := target.AuthGeneration()
+	if unavailable, quotaExceeded := s.pool.driveUnavailableState(targetID, targetAccount, time.Now()); unavailable {
+		if !allowInlineFallback {
+			return nil, nil, errors.Join(driveRequiredErr(quotaExceeded), temporary.Cleanup())
+		}
+		for _, id := range expired {
+			temporary.copies = append(temporary.copies, temporaryDriveCopy{id: id, bound: true})
 		}
 		temporary.release = s.useInlineMedia(used)
 		replaceUploaded()
-		if pageDenied && len(staged) > 0 {
-			inlineOnPage()
-		} else if !driveDenied && len(pending) > 0 {
-			go s.prewarmInlineMediaAsync(ctx, targetAccount, targetAuthGen, pending, token)
-		}
+		inlineOnPage()
 		return rewritten, temporary, nil
 	}
-
-	// Case 3: 同步并发 Drive 上传（未命中 > 15 MiB、含视频或 InteractionStream 非图片附件）
-	if token == "" {
+	if !keepImages && canAsyncInlineDriveUpload(pending, pendingBytes) {
+		for _, id := range expired {
+			temporary.copies = append(temporary.copies, temporaryDriveCopy{id: id, bound: true})
+		}
+		temporary.release = s.useInlineMedia(used)
+		replaceUploaded()
+		inlineOnPage()
+		s.startBackgroundInlineMediaUpload(asyncUploadGateFrom(ctx), targetAccount, targetAuthGen, token, tokenAt, pending)
+		return rewritten, temporary, nil
+	}
+	if token != "" {
+		s.client.storeDriveTokenFor(targetID, targetAccount, targetAuthGen, token, tokenAt)
+	} else {
 		token = s.client.cachedDriveTokenFor(targetID, targetAccount, targetAuthGen)
 	}
 	tokenFromCache := token != ""
@@ -2455,12 +2769,17 @@ func (s *PooledService) UploadInlineMediaToLease(
 		lookupSummary.add(err, callerCanceled)
 		lookupSummary.add(folderErr, callerCanceled)
 		if lookupSummary.allAuthMissing() {
-			temporary.release = s.useInlineMedia(used)
-			replaceUploaded()
-			if token == "" && len(staged) > 0 {
-				inlineOnPage()
+			s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+			if allowInlineFallback {
+				temporary.release = s.useInlineMedia(used)
+				replaceUploaded()
+				if token == "" {
+					inlineOnPage()
+				}
+				return rewritten, temporary, nil
 			}
-			return rewritten, temporary, nil
+			temporary.release = s.useInlineMedia(used)
+			return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
 		}
 		isInternalCancel := func(cause error) bool {
 			return errors.Is(cause, context.Canceled) && !callerCanceled
@@ -2492,75 +2811,13 @@ func (s *PooledService) UploadInlineMediaToLease(
 	uploadStart := time.Now()
 	uploadedCount := 0
 	if len(pending) > 0 && folderErr == nil {
-		drive, ok := s.client.transport.(DriveTransport)
-		if !ok {
-			temporary.release = s.useInlineMedia(used)
-			return nil, nil, errors.Join(fmt.Errorf("transport does not support Drive"), temporary.Cleanup())
+		var uploadedFiles map[inlineMediaKey]FileRef
+		var boundIDs []string
+		uploadedFiles, boundIDs, uploadedCount, uploadErr = s.uploadAndBindInlineMedia(targetCtx, targetID, targetAccount, targetAuthGen, state, pending, &summary, false)
+		for key, file := range uploadedFiles {
+			files[key] = file
 		}
-		uploadCtx, cancelUploads := context.WithCancel(targetCtx)
-		resultChannel := make(chan uploadResult, len(pending))
-		sem := make(chan struct{}, min(len(pending), inlineMediaUploadConcurrency))
-		for index, job := range pending {
-			go func(index int, job uploadJob) {
-				select {
-				case sem <- struct{}{}:
-				case <-uploadCtx.Done():
-					resultChannel <- uploadResult{index: index, err: uploadCtx.Err()}
-					return
-				}
-				defer func() { <-sem }()
-				file, err := s.uploadInlineJob(uploadCtx, drive, targetID, targetAccount, targetAuthGen, state, job, true)
-				resultChannel <- uploadResult{index: index, file: file, err: err}
-			}(index, job)
-		}
-		results := make([]uploadResult, len(pending))
-		for range pending {
-			result := <-resultChannel
-			results[result.index] = result
-			if result.err != nil {
-				cancelUploads()
-			}
-		}
-		cancelUploads()
-		var failures GroupedErrors
-		var canceledErr error
-		callerCanceled := targetCtx.Err() != nil
-		bindings := make([]inlineMediaBinding, 0, len(pending))
-		boundIndices := make([]int, 0, len(pending))
-		for index, result := range results {
-			if result.err != nil {
-				summary.add(result.err, callerCanceled)
-				if !callerCanceled && errors.Is(result.err, context.Canceled) {
-					if canceledErr == nil {
-						canceledErr = result.err
-					}
-					continue
-				}
-				failures.Add("", result.err)
-				continue
-			}
-			job := pending[index]
-			bindings = append(bindings, inlineMediaBinding{file: result.file, key: job.key, size: int64(len(job.blob.Data))})
-			boundIndices = append(boundIndices, index)
-		}
-		if len(bindings) > 0 {
-			if bindErr := s.bindOrCleanupInlineJobs(targetCtx, targetID, targetAccount, targetAuthGen, state, bindings); bindErr != nil {
-				failures.Add("", bindErr)
-				summary.add(bindErr, callerCanceled)
-			} else {
-				for _, index := range boundIndices {
-					job := pending[index]
-					file := results[index].file
-					files[job.key] = file
-					used = append(used, file.ID)
-					uploadedCount++
-				}
-			}
-		}
-		if len(failures) == 0 && canceledErr != nil {
-			failures.Add("", canceledErr)
-		}
-		uploadErr = failures.Join(nil)
+		used = append(used, boundIDs...)
 	}
 	if timing != nil {
 		timing.Upload = time.Since(uploadStart)
@@ -2572,10 +2829,24 @@ func (s *PooledService) UploadInlineMediaToLease(
 	}
 	temporary.release = s.useInlineMedia(used)
 	if summary.allAuthMissing() {
-		replaceUploaded()
-		return rewritten, temporary, nil
+		s.pool.markDriveUnavailable(targetAccount, driveAuthUnavailableTTL, false)
+		if allowInlineFallback {
+			replaceUploaded()
+			inlineOnPage()
+			return rewritten, temporary, nil
+		}
+		return nil, nil, errors.Join(driveRequiredErr(false), temporary.Cleanup())
 	}
-	if uploadErr != nil && (keepImages || !summary.allQuotaExceeded()) {
+	if summary.allQuotaExceeded() {
+		s.pool.markDriveUnavailable(targetAccount, driveQuotaUnavailableTTL, true)
+		if allowInlineFallback {
+			replaceUploaded()
+			inlineOnPage()
+			return rewritten, temporary, nil
+		}
+		return nil, nil, errors.Join(driveRequiredErr(true), temporary.Cleanup())
+	}
+	if uploadErr != nil && (!allowInlineFallback || !summary.allQuotaExceeded()) {
 		if summary.authErr != nil {
 			s.client.InvalidateDriveCache(targetID)
 			uploadErr = errors.Join(uploadErr, target.ConfirmAuthenticationFailure(targetCtx, summary.authErr))
@@ -2687,7 +2958,8 @@ func (p *AccountPool) fileReferenceMetadata(ctx context.Context, fileID, targetI
 	}, nil
 }
 
-// UploadDrive 通过当前账户固定出口上传 Drive 文件
+// UploadDrive 通过账户固定出口上传 Drive 文件：Size < 0 走 resumable 分块，其余走 gapi multipart
+// 上下文已带 flightAccount 时免取租约直发，否则经 resolveAccountLease 取得并发槽位
 func (t *MakerSuiteHTTPTransport) UploadDrive(ctx context.Context, accountID string, token string, request UploadRequest) (_ FileRef, err error) {
 	var account *Account
 	if flightAccount, ok := flightAccountFromContext(ctx); ok && flightAccount.ID == accountID && t.pool.isCurrentAccount(flightAccount) {
@@ -2735,7 +3007,7 @@ func (t *MakerSuiteHTTPTransport) UploadDrive(ctx context.Context, accountID str
 	return uploadDriveMultipart(uploadCtx, client, driveUploadURL+url.QueryEscape(apiKey), headers, request)
 }
 
-// clientDetails 返回官网页面 gapi 请求的 X-ClientDetails：按 encodeURIComponent 写出的 appVersion、platform 与 User-Agent
+// clientDetails 按 JS encodeURIComponent 编码 gapi X-ClientDetails（appVersion、platform 与 User-Agent）
 func clientDetails(appVersion, platform, userAgent string) string {
 	return "appVersion=" + uriComponent(appVersion) + "&platform=" + uriComponent(platform) + "&userAgent=" + uriComponent(userAgent)
 }
@@ -2765,7 +3037,8 @@ func (t *MakerSuiteHTTPTransport) cachedGapiFingerprint(account *Account) (gapiF
 	return entry, nil
 }
 
-// gapiHeaders 返回官网页面 gapi 请求的公共头与页面的 API key，X-ClientDetails 取账户指纹的 appVersion、platform 与 User-Agent
+// gapiHeaders 构造官网 gapi 请求公共头并返回页面 API key，依据见 docs/protocol.md「6. 函数、Google 工具、Drive 与媒体」
+// X-ClientDetails 取自账户固定指纹的 appVersion、platform 与 User-Agent
 func (t *MakerSuiteHTTPTransport) gapiHeaders(ctx context.Context, account *Account) (http.Header, string, error) {
 	public, err := t.headers.ProtocolHeaders(ctx, account.ID)
 	if err != nil {
@@ -2825,8 +3098,8 @@ func (t *MakerSuiteHTTPTransport) StartDriveDiscoveryAsync(ctx context.Context, 
 	}()
 }
 
-// startDriveDiscovery 在账户首次经 gapi 上传前于后台读取一次 Drive v3 discovery 文档，返回的通道在 GET discovery 的请求头写出后关闭，账户已读取过时返回 nil
-// 同一账户同时只有一次读取，读取不随调用方取消
+// startDriveDiscovery 在账户首次 gapi 上传前后台读取 Drive v3 discovery 文档，已读过时返回 nil
+// 返回通道在 GET 请求头写出后关闭；同账户并发去重，不随调用方取消，超时上限为 driveLookupFlightTimeout
 func (t *MakerSuiteHTTPTransport) startDriveDiscovery(ctx context.Context, account *Account, client *http.Client, gapi http.Header, apiKey string) <-chan struct{} {
 	t.driveMu.Lock()
 	if t.driveDiscovered[account.ID] == account {
@@ -2945,7 +3218,8 @@ type DriveFileReader interface {
 // driveFileURL 是页面 gapi 读取对话附件的 ID、类型、名称与缩略图地址的 Drive v3 files.get 地址，参数依次为文件 ID 与 API key
 const driveFileURL = "https://content.googleapis.com/drive/v3/files/%s?supportsAllDrives=true&fields=id%%2C%%20mimeType%%2C%%20name%%2C%%20thumbnailLink&key=%s&%%24unique=gc719"
 
-// ReadDriveFile 像官网对话中新一轮显示附件一样经 gapi 读取 Drive v3 discovery 文档与文件的 ID、类型、名称和缩略图地址，再载入去掉尺寸后缀的缩略图；失败只记日志
+// ReadDriveFile 经 gapi 读取 Drive discovery、文件元数据与去掉尺寸后缀的缩略图，失败仅记录告警日志
+// 依据见 aistudio/waa/waa.md「与官网会话的差异」
 func (t *MakerSuiteHTTPTransport) ReadDriveFile(ctx context.Context, accountID, token, fileID string) {
 	if err := t.getDriveFile(ctx, accountID, token, fileID); err != nil {
 		slog.Warn("读取对话附件失败", "account", accountID, "error", err)
@@ -3017,7 +3291,8 @@ func (t *MakerSuiteHTTPTransport) getDriveFile(ctx context.Context, accountID, t
 	return errors.Join(readErr, response.Body.Close())
 }
 
-// uploadDriveMultipart 按官网 gapi 的多部分正文上传：元数据为文件名与应用文件夹，文件部分为 base64
+// uploadDriveMultipart 按官网 gapi multipart/related 格式上传（元数据 JSON + Base64 正文）
+// 依据见 docs/protocol.md「6. 函数、Google 工具、Drive 与媒体」
 func uploadDriveMultipart(ctx context.Context, client *http.Client, address string, headers http.Header, request UploadRequest) (FileRef, error) {
 	metadata, err := scriptJSON(struct {
 		Name    string   `json:"name"`
@@ -3029,29 +3304,65 @@ func uploadDriveMultipart(ctx context.Context, client *http.Client, address stri
 	prefix := "\r\n\r\n--" + gapiBoundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n\r\n" + metadata +
 		"\r\n\r\n\r\n--" + gapiBoundary + "\r\nContent-Type: " + request.MIME + "\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
 	suffix := "\r\n--" + gapiBoundary + "--"
-	encoded, writer := io.Pipe()
-	go func() {
-		buffered := bufio.NewWriterSize(writer, 64<<10)
-		encoder := base64.NewEncoder(base64.StdEncoding, buffered)
-		_, err := io.Copy(encoder, request.Reader)
-		if err == nil {
-			err = encoder.Close()
-		}
-		if err == nil {
-			err = buffered.Flush()
-		}
-		writer.CloseWithError(err)
-	}()
-	body := struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(strings.NewReader(prefix), encoded, strings.NewReader(suffix)), encoded}
+	expectedB64Len := base64.StdEncoding.EncodedLen(int(request.Size))
+	var body io.Reader
+	var pipeReader *io.PipeReader
+	if len(request.RawBase64) > 0 && len(request.RawBase64) == expectedB64Len {
+		body = io.MultiReader(strings.NewReader(prefix), bytes.NewReader(request.RawBase64), strings.NewReader(suffix))
+	} else {
+		var writer *io.PipeWriter
+		pipeReader, writer = io.Pipe()
+		go func() {
+			buffered := bufio.NewWriterSize(writer, 64<<10)
+			var rawBuf [24 * 1024]byte
+			var encBuf [32 * 1024]byte
+			var carry [3]byte
+			carryLen := 0
+			var err error
+			for {
+				n, readErr := request.Reader.Read(rawBuf[carryLen:])
+				total := carryLen + n
+				if total >= 3 {
+					aligned := total - (total % 3)
+					encLen := base64.StdEncoding.EncodedLen(aligned)
+					base64simd.Encode(encBuf[:encLen], rawBuf[:aligned])
+					if _, err = buffered.Write(encBuf[:encLen]); err != nil {
+						break
+					}
+					carryLen = copy(carry[:], rawBuf[aligned:total])
+					copy(rawBuf[:carryLen], carry[:carryLen])
+				} else {
+					carryLen = total
+				}
+				if readErr != nil {
+					if readErr != io.EOF {
+						err = readErr
+					} else if carryLen > 0 {
+						encLen := base64.StdEncoding.EncodedLen(carryLen)
+						base64simd.Encode(encBuf[:encLen], rawBuf[:carryLen])
+						_, err = buffered.Write(encBuf[:encLen])
+					}
+					break
+				}
+			}
+			if err == nil {
+				err = buffered.Flush()
+			}
+			writer.CloseWithError(err)
+		}()
+		body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(strings.NewReader(prefix), pipeReader, strings.NewReader(suffix)), pipeReader}
+	}
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, address, body)
 	if err != nil {
-		_ = encoded.Close()
+		if pipeReader != nil {
+			_ = pipeReader.Close()
+		}
 		return FileRef{}, err
 	}
-	httpRequest.ContentLength = int64(len(prefix)) + int64(base64.StdEncoding.EncodedLen(int(request.Size))) + int64(len(suffix))
+	httpRequest.ContentLength = int64(len(prefix)) + int64(expectedB64Len) + int64(len(suffix))
 	httpRequest.Header = headers.Clone()
 	httpRequest.Header.Set("Content-Type", `multipart/related; boundary="`+gapiBoundary+`"`)
 	httpRequest.Header.Set("Sec-Fetch-Storage-Access", "none")
@@ -3206,7 +3517,7 @@ func driveUploadRPCError(method string, status int, body []byte) error {
 	return &RPCError{Method: method, StatusCode: status, Message: message}
 }
 
-// DownloadDrive 通过当前账户固定出口下载 Drive 文件
+// DownloadDrive 通过账户固定出口下载 Drive 文件，未传入租约时由返回的 MediaStream.Body.Close 释放槽位
 func (t *MakerSuiteHTTPTransport) DownloadDrive(ctx context.Context, accountID string, token string, fileID string) (MediaStream, error) {
 	lease, owned, err := resolveAccountLease(ctx, t.pool, AccountSelection{AccountID: accountID})
 	if err != nil {

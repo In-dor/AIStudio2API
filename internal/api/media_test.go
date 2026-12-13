@@ -3,6 +3,10 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"strings"
 	"testing"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -86,5 +90,122 @@ func TestOpenAIVideoContentParts(t *testing.T) {
 	}
 	if parts[2].ExternalMedia == nil || parts[2].ExternalMedia.URL != "https://www.youtube.com/watch?v=rOVtjJkqtiA" {
 		t.Fatalf("youtube video=%#v", parts[2])
+	}
+}
+
+// TestGeminiResponseFormatImageMIME 核对 responseFormat.image.mimeType 与 imageConfig.task 按 Discovery 枚举解析为规范值，非法 mimeType 返回错误
+func TestGeminiResponseFormatImageMIME(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, wantMIME, wantTask, wantErr string
+	}{
+		{"PNG", `"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, "image/png", "", ""},
+		{"JPEG", `"responseFormat":{"image":{"mimeType":"image_jpeg"}}`, "image/jpeg", "", ""},
+		{"unspecified", `"responseFormat":{"image":{"mimeType":"MIME_TYPE_UNSPECIFIED"}}`, "", "", ""},
+		{"last mime overrides", `"responseFormat":[{"image":{"mimeType":"IMAGE_PNG"}},{"image":{"mimeType":"IMAGE_JPEG"}}]`, "image/jpeg", "", ""},
+		{"PNG with transparent", `"imageConfig":{"background":"TRANSPARENT"},"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, "image/png", "", ""},
+		{"PNG mime string", `"responseFormat":{"image":{"mimeType":"image/png"}}`, "image/png", "", ""},
+		{"imageOutputOptions PNG", `"imageConfig":{"imageOutputOptions":{"mimeType":"image/png"}}`, "image/png", "", ""},
+		{"outputMimeType JPEG", `"imageConfig":{"outputMimeType":"image/jpeg","outputCompressionQuality":85}`, "image/jpeg", "", ""},
+		{"responseFormat overrides imageConfig mime", `"imageConfig":{"outputMimeType":"image/jpeg"},"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, "image/png", "", ""},
+		{"upscale task", `"imageConfig":{"task":"UPSCALE"}`, "", "upscale", ""},
+		{"svg_layering task", `"imageConfig":{"task":"SVG_LAYERING"}`, "", "svg_layering", ""},
+		{"task unspecified", `"imageConfig":{"task":"TASK_UNSPECIFIED"}`, "", "", ""},
+		{"invalid task", `"imageConfig":{"task":"PAINT"}`, "", "", "task must be upscale or svg_layering"},
+		{"invalid compression", `"imageConfig":{"outputCompressionQuality":101}`, "", "", "outputCompressionQuality must be between 0 and 100"},
+		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "", "", `generationConfig.responseFormat.image.mimeType "IMAGE_WEBP" is not supported`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var input geminiRequest
+			if err := json.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"generationConfig":{`+tc.config+`}}`), &input); err != nil {
+				t.Fatal(err)
+			}
+			req, err := input.toGenerateRequest("test", "gemini-nano-banana-3")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			gotMIME, gotTask := "", ""
+			if req.Config.ImageConfig != nil {
+				gotMIME, gotTask = req.Config.ImageConfig.OutputMIME, req.Config.ImageConfig.Task
+			}
+			if gotMIME != tc.wantMIME || gotTask != tc.wantTask {
+				t.Fatalf("OutputMIME=%q Task=%q want %q %q", gotMIME, gotTask, tc.wantMIME, tc.wantTask)
+			}
+		})
+	}
+}
+
+// TestGeminiImageCompressionQualityZero 验证 compressionQuality 为 0 不被当作未指定，编出的 WebP 小于默认质量 75
+func TestGeminiImageCompressionQualityZero(t *testing.T) {
+	zero := 0
+	withMIME := geminiGenerationConfig{
+		ImageConfig: &geminiImageConfig{
+			ImageOutputOptions: &geminiImageOutputOptions{MIMEType: "image/webp", CompressionQuality: &zero},
+		},
+	}
+	gotWithMIME, err := withMIME.imageFormat()
+	if err != nil || gotWithMIME == nil || gotWithMIME.MIME != "image/webp" || gotWithMIME.Compression == nil || *gotWithMIME.Compression != 0 {
+		t.Fatalf("imageFormat(webp,0)=%+v err=%v", gotWithMIME, err)
+	}
+
+	onlyQuality := geminiGenerationConfig{
+		ImageConfig: &geminiImageConfig{
+			ImageOutputOptions: &geminiImageOutputOptions{CompressionQuality: &zero},
+		},
+	}
+	gotOnlyQuality, err := onlyQuality.imageFormat()
+	if err != nil || gotOnlyQuality == nil || gotOnlyQuality.MIME != "" || gotOnlyQuality.Compression == nil || *gotOnlyQuality.Compression != 0 {
+		t.Fatalf("imageFormat(quality 0 only)=%+v err=%v", gotOnlyQuality, err)
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			img.Set(x, y, color.RGBA{uint8(x * 4), uint8(y * 4), uint8(x ^ y), 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	encodeWebP := func(format outputImageFormat) []byte {
+		ev := aistudio.Event{Kind: aistudio.EventMedia, InlineData: aistudio.NewBlob("image/png", pngBuf.Bytes())}
+		out, err := convertImageEvent(ev, format)
+		if err != nil {
+			t.Fatalf("convertImageEvent(%+v): %v", format, err)
+		}
+		return out.InlineData.Bytes()
+	}
+
+	q75 := 75
+	rawQ0 := encodeWebP(*gotWithMIME)
+	rawQ75 := encodeWebP(outputImageFormat{MIME: "image/webp", Compression: &q75})
+	rawDefault := encodeWebP(outputImageFormat{MIME: "image/webp"})
+	if bytes.Equal(rawQ0, rawQ75) {
+		t.Fatalf("quality 0 WebP matches quality 75 (%d bytes)", len(rawQ0))
+	}
+	if len(rawQ0) >= len(rawQ75) {
+		t.Fatalf("quality 0 WebP len=%d not smaller than quality 75 len=%d", len(rawQ0), len(rawQ75))
+	}
+	if !bytes.Equal(rawDefault, rawQ75) {
+		t.Fatalf("nil compression WebP len=%d differs from quality 75 len=%d", len(rawDefault), len(rawQ75))
+	}
+	decoded, err := decodeImage(rawQ0)
+	if err != nil || decoded.Bounds().Dx() != 64 || decoded.Bounds().Dy() != 64 {
+		t.Fatalf("decode quality 0 WebP failed: bounds=%v err=%v", decoded, err)
+	}
+
+	// 只指定 compressionQuality=0 不指定 MIME 时，已有 WebP 应按质量 0 重编码而非原样跳过
+	reencoded, err := convertImageEvent(aistudio.Event{Kind: aistudio.EventMedia, InlineData: aistudio.NewBlob("image/webp", rawQ75)}, *gotOnlyQuality)
+	if err != nil {
+		t.Fatalf("convertImageEvent(quality 0 only): %v", err)
+	}
+	if bytes.Equal(reencoded.InlineData.Bytes(), rawQ75) || len(reencoded.InlineData.Bytes()) >= len(rawQ75) {
+		t.Fatalf("quality 0 only did not re-encode WebP: got %d bytes vs input %d bytes", len(reencoded.InlineData.Bytes()), len(rawQ75))
 	}
 }

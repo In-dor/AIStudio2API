@@ -21,7 +21,6 @@ import {
   voiceCode,
 } from './snippets'
 
-// CodeInput 是生成能力示例所需的服务地址、所选协议、语言与模型
 export interface CodeInput {
   origin: string
   protocol: string
@@ -44,12 +43,10 @@ export interface Capability {
   code: (input: CodeInput) => string
 }
 
-// option 从已有的语言选项中按值取出若干项
 function option(options: CodeOption[], ...values: string[]): CodeOption[] {
   return values.map((value) => options.find((item) => item.value === value)!)
 }
 
-// restOption 是 cURL 示例的语言选项
 const restOption: CodeOption = {
   value: 'rest',
   label: 'cURL',
@@ -57,13 +54,10 @@ const restOption: CodeOption = {
   file: 'request.sh',
 }
 
-// googleOptions 是 Google Gen AI SDK 与 cURL 的语言选项
 const googleOptions = [...option(codeOptions, 'python', 'typescript'), restOption]
 
-// openAIOptions 是 OpenAI SDK 与 cURL 的语言选项
 const openAIOptions = [...option(codeOptions, 'openai-python', 'openai-typescript'), restOption]
 
-// anthropicOptions 是 Anthropic SDK 与 cURL 的语言选项
 const anthropicOptions: CodeOption[] = [
   { value: 'anthropic-python', label: 'Anthropic Python', highlight: 'python', file: 'main.py' },
   {
@@ -75,7 +69,6 @@ const anthropicOptions: CodeOption[] = [
   restOption,
 ]
 
-// prompt 是只含一段用户文字的 Gemini API 请求，config 为生成参数
 function prompt(text: string, config: Record<string, unknown> = {}): GenerateRequest {
   return { contents: [{ role: 'user', parts: [{ text }] }], generationConfig: config }
 }
@@ -107,7 +100,6 @@ export function chatModel(model: Model): boolean {
   )
 }
 
-// capabilities 是接入页按能力列出的用法，模型来自实时目录
 export const capabilities: Capability[] = [
   {
     id: 'chat',

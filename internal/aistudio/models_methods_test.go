@@ -158,4 +158,30 @@ func TestModelMethodsNeverSerializeNull(t *testing.T) {
 	if len(public) != 1 || public[0].ID != "gemini-2.5-flash" || public[0].Methods == nil {
 		t.Fatalf("PublicModels=%#v want only gemini-2.5-flash with non-nil Methods", public)
 	}
+
+	// 验证共享目录快速路径（PooledService.CachedModels 直接返回 sharedCatalog.models 只读切片）下 Methods 也恒为非 nil
+	sharedCat, err := parseModelCatalogBytes(payload, false)
+	if err != nil {
+		t.Fatalf("parseModelCatalogBytes: %v", err)
+	}
+	if !isSharedModelSlice(sharedCat.models) {
+		t.Fatalf("expected parseModelCatalogBytes to produce a shared model slice")
+	}
+	sharedPool := NewAccountPool([]*Account{
+		{ID: "shared-1@example.com", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: sharedCat.models},
+		{ID: "shared-2@example.com", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: sharedCat.models},
+	}, 1)
+	sharedSvc := NewPooledService(sharedPool, NewClient(ClientOptions{}))
+	cached := sharedSvc.CachedModels()
+	if len(cached) != 4 || !isSharedModelSlice(cached) || &cached[0] != &sharedCat.models[0] {
+		t.Fatalf("expected CachedModels to hit shared slice fast path, got len=%d shared=%v", len(cached), isSharedModelSlice(cached))
+	}
+	for _, m := range cached {
+		if m.Methods == nil {
+			t.Fatalf("CachedModels shared fast-path returned nil Methods for %s", m.ID)
+		}
+	}
+	if cached[0].ID != "genie-4" || len(cached[0].Methods) != 0 {
+		t.Fatalf("CachedModels shared[0]=%+v want genie-4 with empty non-nil Methods", cached[0])
+	}
 }

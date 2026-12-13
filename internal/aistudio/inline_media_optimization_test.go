@@ -1,9 +1,7 @@
 package aistudio
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +17,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
-// TestStickyRoutingForInlineMedia 测试内联附件提取、InlineMediaAccounts 按字节/命中数排序、分层 PreferIdlePage 调度及过期过滤
+// TestStickyRoutingForInlineMedia 测试内联附件键提取、InlineMediaAccounts 按字节/命中数排序、空 allowed 切片过滤、分层 PreferIdlePage 调度及过期过滤
 func TestStickyRoutingForInlineMedia(t *testing.T) {
 	img1Data := []byte("image-data-1")
 	img2Data := []byte("image-data-2-much-longer-payload")
@@ -43,15 +41,17 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 		},
 	}
 
-	keys := ExtractInlineMediaKeys(contents)
-	if len(keys) != 2 {
-		t.Fatalf("expected 2 unique keys, got %d", len(keys))
+	key1 := inlineMediaKeyOf(contents[0].Parts[1])
+	key1Dup := inlineMediaKeyOf(contents[1].Parts[0])
+	key2 := inlineMediaKeyOf(contents[1].Parts[1])
+	if key1 != key1Dup {
+		t.Fatalf("expected identical keys for duplicate inline part: %+v != %+v", key1, key1Dup)
 	}
-	if keys[0].Name != "img1.png" || keys[0].MIME != "image/png" {
-		t.Errorf("unexpected key[0]: %+v", keys[0])
+	if key1.name != "img1.png" || key1.mime != "image/png" {
+		t.Errorf("unexpected key1: %+v", key1)
 	}
-	if keys[1].Name != "img2.jpg" || keys[1].MIME != "image/jpeg" {
-		t.Errorf("unexpected key[1]: %+v", keys[1])
+	if key2.name != "img2.jpg" || key2.mime != "image/jpeg" {
+		t.Errorf("unexpected key2: %+v", key2)
 	}
 
 	// 测试调度池按命中字节数降序排序与分层 PreferIdlePage 路由
@@ -63,21 +63,21 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 
 	// acc2 缓存了 img1 (较短)
 	acc2.runtime.Resources["drive-img-1"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now,
+		Kind: "inline-media", MIME: key1.mime, SHA256: key1.sha256, DisplayName: key1.name, UsedAt: now,
 	}
 	// acc3 缓存了 img1 和 img2 (总字节数最高，命中数也最高)
 	acc3.runtime.Resources["drive-img-1-b"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now,
+		Kind: "inline-media", MIME: key1.mime, SHA256: key1.sha256, DisplayName: key1.name, UsedAt: now,
 	}
 	acc3.runtime.Resources["drive-img-2-b"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[1].MIME, SHA256: keys[1].SHA256, DisplayName: keys[1].Name, UsedAt: now,
+		Kind: "inline-media", MIME: key2.mime, SHA256: key2.sha256, DisplayName: key2.name, UsedAt: now,
 	}
 
 	// 单账户并发设为 2，便于验证账号忙（active==1 无空闲页）时的分层 PreferIdlePage 行为
 	pool := NewAccountPool([]*Account{acc1, acc2, acc3}, 2)
 	pool.SetRoutingStrategy("round-robin")
 
-	// 1. 验证 InlineMediaAccounts 按总命中字节降序排列及 allowed 过滤
+	// 1. 验证 InlineMediaAccounts 按总命中字节降序排列及 allowed 过滤（含空非 nil 切片）
 	preferred := pool.InlineMediaAccounts(contents, nil)
 	if len(preferred) != 2 || preferred[0] != "acc-3" || preferred[1] != "acc-2" {
 		t.Fatalf("InlineMediaAccounts(all) = %v, want [acc-3 acc-2]", preferred)
@@ -85,6 +85,9 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 	filtered := pool.InlineMediaAccounts(contents, []string{"acc-1", "acc-2"})
 	if len(filtered) != 1 || filtered[0] != "acc-2" {
 		t.Fatalf("InlineMediaAccounts(allowed=[acc-1 acc-2]) = %v, want [acc-2]", filtered)
+	}
+	if emptyAllowed := pool.InlineMediaAccounts(contents, []string{}); emptyAllowed != nil {
+		t.Fatalf("InlineMediaAccounts(allowed=[]) = %v, want nil", emptyAllowed)
 	}
 
 	ctx := context.Background()
@@ -161,7 +164,7 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 	// 4. 验证按字节数优先于附件数：acc-2 仅命中 img2 (32B)，acc-3 仅命中 img1 (12B) 时，acc-2 排在 acc-3 前面
 	delete(acc2.runtime.Resources, "drive-img-1")
 	acc2.runtime.Resources["drive-img-2-only"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[1].MIME, SHA256: keys[1].SHA256, DisplayName: keys[1].Name, UsedAt: now,
+		Kind: "inline-media", MIME: key2.mime, SHA256: key2.sha256, DisplayName: key2.name, UsedAt: now,
 	}
 	delete(acc3.runtime.Resources, "drive-img-2-b")
 	byBytes := pool.InlineMediaAccounts(contents, nil)
@@ -171,10 +174,10 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 
 	// 5. 验证过期缓存不参与 InlineMediaAccounts
 	acc2.runtime.Resources["drive-img-2-only"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[1].MIME, SHA256: keys[1].SHA256, DisplayName: keys[1].Name, UsedAt: now.Add(-2 * time.Hour),
+		Kind: "inline-media", MIME: key2.mime, SHA256: key2.sha256, DisplayName: key2.name, UsedAt: now.Add(-2 * time.Hour),
 	}
 	acc3.runtime.Resources["drive-img-1-b"] = ResourceBinding{
-		Kind: "inline-media", MIME: keys[0].MIME, SHA256: keys[0].SHA256, DisplayName: keys[0].Name, UsedAt: now.Add(-2 * time.Hour),
+		Kind: "inline-media", MIME: key1.mime, SHA256: key1.sha256, DisplayName: key1.name, UsedAt: now.Add(-2 * time.Hour),
 	}
 	if expiredPref := pool.InlineMediaAccounts(contents, nil); len(expiredPref) != 0 {
 		t.Fatalf("expected no preferred accounts after expiry, got %v", expiredPref)
@@ -184,72 +187,6 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 // TestExtractInlineMediaKeysAndStickyRouting 测试内联附件提取与带内联缓存命中加权的轮询粘性调度（兼容旧名）
 func TestExtractInlineMediaKeysAndStickyRouting(t *testing.T) {
 	TestStickyRoutingForInlineMedia(t)
-}
-
-// TestBindingPromptHashEquivalence 验证流式 SHA-256 与原始 bindingPrompt 字符串哈希的严格等价性
-func TestBindingPromptHashEquivalence(t *testing.T) {
-	testCases := []struct {
-		name    string
-		request GenerateRequest
-	}{
-		{
-			name: "pure text",
-			request: GenerateRequest{
-				Contents: []Content{
-					{Parts: []Part{{Text: "Hello world"}}},
-					{Parts: []Part{{Text: "Second turn"}, {Text: "with multiple parts"}}},
-				},
-			},
-		},
-		{
-			name: "text and inline images",
-			request: GenerateRequest{
-				Contents: []Content{
-					{
-						Parts: []Part{
-							{Text: "Describe this image:"},
-							{InlineData: &Blob{MIME: "image/png", Data: []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtestdata123456789")}, DisplayName: "test.png"},
-							{Text: "And this file:"},
-							{File: &FileRef{ID: "drive-file-abc-123"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name: "multiple large inline blobs",
-			request: GenerateRequest{
-				Contents: []Content{
-					{
-						Parts: []Part{
-							{InlineData: &Blob{MIME: "image/jpeg", Data: bytes.Repeat([]byte{0x42, 0x43, 0x44, 0x45}, 10000)}},
-							{InlineData: &Blob{MIME: "image/webp", Data: bytes.Repeat([]byte{0x10, 0x20, 0x30, 0x40}, 5000)}},
-							{Text: "Some suffix text"},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			strPrompt, err := bindingPrompt(tc.request)
-			if err != nil {
-				t.Fatalf("bindingPrompt failed: %v", err)
-			}
-			expectedHash := fmt.Sprintf("%x", sha256.Sum256([]byte(strPrompt)))
-
-			gotHash, err := bindingPromptHash(tc.request)
-			if err != nil {
-				t.Fatalf("bindingPromptHash failed: %v", err)
-			}
-
-			if gotHash != expectedHash {
-				t.Errorf("hash mismatch:\nexpected: %s\ngot:      %s", expectedHash, gotHash)
-			}
-		})
-	}
 }
 
 type testRPCTransport struct {
@@ -271,7 +208,15 @@ func (m *testRPCTransport) Do(ctx context.Context, req RPCRequest) (*RPCResponse
 	return &RPCResponse{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`["mock"]`))}, nil
 }
 
-// TestClientDriveCachingAndNoAuthMemoization 测试 AccessToken、appFolder 缓存及 unauthorized_client 快速失败记忆
+type stubPageCatalogErrorProvider struct {
+	err error
+}
+
+func (p stubPageCatalogErrorProvider) PageCatalog(_ context.Context, _ string, _ bool) (camoufoxnative.PageCatalog, error) {
+	return camoufoxnative.PageCatalog{}, p.err
+}
+
+// TestClientDriveCachingAndNoAuthMemoization 测试 fetchDriveTokenFor/fetchAppFolderFor 缓存、AccountPool.driveUnavailable authGeneration 失效与服务/号池清理入口
 func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	ctx := context.Background()
 
@@ -279,14 +224,6 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		handler: func(req RPCRequest) (*RPCResponse, error) {
 			switch req.Method {
 			case "GenerateAccessToken":
-				if req.AccountID == "no-auth-user" {
-					return nil, &RPCError{
-						Method:     "GenerateAccessToken",
-						StatusCode: http.StatusUnauthorized,
-						Code:       16,
-						Message:    "OAuth error: unauthorized_client.",
-					}
-				}
 				return &RPCResponse{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
@@ -307,18 +244,30 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		},
 	}
 
-	client := NewClient(ClientOptions{Transport: transport})
+	acc := &Account{
+		ID:      "valid-user",
+		Config:  AccountConfig{Enabled: true},
+		State:   AccountReady,
+		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+	}
+	pool := NewAccountPool([]*Account{acc}, 2)
+	catalogErr := errors.New("stub-catalog-stop")
+	client := NewClient(ClientOptions{
+		Transport: transport,
+		Pages:     stubPageCatalogErrorProvider{err: catalogErr},
+	})
+	service := NewPooledService(pool, client)
 
-	// 1. 测试正常用户的 AccessToken 缓存
-	token1, err := client.GenerateAccessToken(ctx, "valid-user")
+	// 1. 测试 fetchDriveTokenFor 缓存（按 account 与 authGen 命中）
+	token1, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration)
 	if err != nil || token1 != "mock-access-token-xyz" {
-		t.Fatalf("first GenerateAccessToken failed: token=%s err=%v", token1, err)
+		t.Fatalf("first fetchDriveTokenFor failed: token=%s err=%v", token1, err)
 	}
-	token2, err := client.GenerateAccessToken(ctx, "valid-user")
+	token2, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration)
 	if err != nil || token2 != "mock-access-token-xyz" {
-		t.Fatalf("second GenerateAccessToken failed: token=%s err=%v", token2, err)
+		t.Fatalf("second fetchDriveTokenFor failed: token=%s err=%v", token2, err)
 	}
-
 	transport.mu.Lock()
 	generateCalls := transport.callCounts["GenerateAccessToken"]
 	transport.mu.Unlock()
@@ -326,16 +275,15 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected exactly 1 GenerateAccessToken call, got %d", generateCalls)
 	}
 
-	// 2. 测试 appFolder 缓存
-	folder1, err := client.appFolder(ctx, "valid-user")
+	// 2. 测试 fetchAppFolderFor 缓存
+	folder1, err := client.fetchAppFolderFor(ctx, acc.ID, acc, acc.authGeneration, nil)
 	if err != nil || folder1 != "app-folder-id-123" {
-		t.Fatalf("first appFolder failed: folder=%s err=%v", folder1, err)
+		t.Fatalf("first fetchAppFolderFor failed: folder=%s err=%v", folder1, err)
 	}
-	folder2, err := client.appFolder(ctx, "valid-user")
+	folder2, err := client.fetchAppFolderFor(ctx, acc.ID, acc, acc.authGeneration, nil)
 	if err != nil || folder2 != "app-folder-id-123" {
-		t.Fatalf("second appFolder failed: folder=%s err=%v", folder2, err)
+		t.Fatalf("second fetchAppFolderFor failed: folder=%s err=%v", folder2, err)
 	}
-
 	transport.mu.Lock()
 	folderCalls := transport.callCounts["GetAppFolder"]
 	transport.mu.Unlock()
@@ -343,87 +291,216 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected exactly 1 GetAppFolder call, got %d", folderCalls)
 	}
 
-	// 3. 测试 InvalidateDriveCache
-	client.InvalidateDriveCache("valid-user")
-	_, _ = client.GenerateAccessToken(ctx, "valid-user")
+	// 3. 测试 PooledService.InvalidateDriveCache 同时清理 client 缓存与 pool.driveUnavailable
+	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
+		t.Fatalf("driveUnavailableState before invalidate = (%v,%v), want (true,false)", unavail, quota)
+	}
+	service.InvalidateDriveCache(acc.ID)
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected InvalidateDriveCache to clear pool.driveUnavailable")
+	}
+	if _, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration); err != nil {
+		t.Fatalf("fetchDriveTokenFor after invalidate failed: %v", err)
+	}
+	if _, err := client.fetchAppFolderFor(ctx, acc.ID, acc, acc.authGeneration, nil); err != nil {
+		t.Fatalf("fetchAppFolderFor after invalidate failed: %v", err)
+	}
 	transport.mu.Lock()
 	generateCallsAfterInvalidate := transport.callCounts["GenerateAccessToken"]
+	folderCallsAfterInvalidate := transport.callCounts["GetAppFolder"]
 	transport.mu.Unlock()
-	if generateCallsAfterInvalidate != 2 {
-		t.Errorf("expected 2 GenerateAccessToken calls after invalidate, got %d", generateCallsAfterInvalidate)
+	if generateCallsAfterInvalidate != 2 || folderCallsAfterInvalidate != 2 {
+		t.Errorf("expected 2 token & folder calls after invalidate, got token=%d folder=%d", generateCallsAfterInvalidate, folderCallsAfterInvalidate)
 	}
 
-	// 4. 测试 unauthorized_client 记忆化
-	_, errNoAuth1 := client.GenerateAccessToken(ctx, "no-auth-user")
-	if !driveAuthorizationMissing(errNoAuth1) {
-		t.Fatalf("expected driveAuthorizationMissing, got %v", errNoAuth1)
+	// 4. 测试 AccountPool.driveUnavailable 跟踪 authGeneration：代次变更后旧标记自动失效
+	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	pool.mu.Lock()
+	acc.authGeneration++
+	pool.mu.Unlock()
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected authGeneration bump to invalidate prior driveUnavailable mark")
 	}
-	if !client.isDriveAuthMissing("no-auth-user") {
-		t.Errorf("expected isDriveAuthMissing to be true")
+	// 新代次重新写入配额满标记，并在 TTL 到期后自动清除
+	pool.markDriveUnavailable(acc, driveQuotaUnavailableTTL, true)
+	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || !quota {
+		t.Fatalf("driveUnavailableState(quota) = (%v,%v), want (true,true)", unavail, quota)
 	}
-
-	transport.mu.Lock()
-	noAuthCalls1 := transport.callCounts["GenerateAccessToken"]
-	transport.mu.Unlock()
-
-	// 第二次调用应在 0ms 内直接返回错误，不打底层 transport
-	_, errNoAuth2 := client.GenerateAccessToken(ctx, "no-auth-user")
-	if !driveAuthorizationMissing(errNoAuth2) {
-		t.Fatalf("expected driveAuthorizationMissing on second call, got %v", errNoAuth2)
-	}
-	transport.mu.Lock()
-	noAuthCalls2 := transport.callCounts["GenerateAccessToken"]
-	transport.mu.Unlock()
-	if noAuthCalls2 != noAuthCalls1 {
-		t.Errorf("expected no additional RPC call for memoized no-auth, was %d now %d", noAuthCalls1, noAuthCalls2)
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now().Add(driveQuotaUnavailableTTL+time.Second)); unavail {
+		t.Errorf("expected driveUnavailableState to expire after TTL")
 	}
 
-	// 5. 测试 driveNoAuth TTL 过期后自动重新探测
-	client.driveCacheMu.Lock()
-	client.driveNoAuth["no-auth-user"] = cachedDriveNoAuth{until: time.Now().Add(-time.Second)}
-	client.driveCacheMu.Unlock()
-	if client.isDriveAuthMissing("no-auth-user") {
-		t.Errorf("expected isDriveAuthMissing to be false after TTL expiry")
+	// 5. 测试 ClearAccountState、RefreshAccountModels、RefreshAccountState(wait=true) 与 VerifyAccount 清理 driveUnavailable
+	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	if err := pool.ClearAccountState(acc.ID); err != nil {
+		t.Fatalf("ClearAccountState failed: %v", err)
 	}
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected ClearAccountState to clear driveUnavailable")
+	}
+
+	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	if _, err := service.RefreshAccountModels(ctx, acc.ID, false); !errors.Is(err, catalogErr) {
+		t.Fatalf("RefreshAccountModels err = %v, want %v", err, catalogErr)
+	}
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected RefreshAccountModels to clear driveUnavailable")
+	}
+
+	// RefreshAccountState(wait=false) 不主动清空，wait=true 清空
+	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	if _, err := service.RefreshAccountState(ctx, acc.ID, false); !errors.Is(err, catalogErr) {
+		t.Fatalf("RefreshAccountState(wait=false) err = %v, want %v", err, catalogErr)
+	}
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail {
+		t.Errorf("expected RefreshAccountState(wait=false) to preserve driveUnavailable")
+	}
+	if _, err := service.RefreshAccountState(ctx, acc.ID, true); !errors.Is(err, catalogErr) {
+		t.Fatalf("RefreshAccountState(wait=true) err = %v, want %v", err, catalogErr)
+	}
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected RefreshAccountState(wait=true) to clear driveUnavailable")
+	}
+
+	pool.markDriveUnavailable(acc, driveQuotaUnavailableTTL, true)
+	if err := service.VerifyAccount(ctx, acc.ID); !errors.Is(err, catalogErr) {
+		t.Fatalf("VerifyAccount err = %v, want %v", err, catalogErr)
+	}
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected VerifyAccount to clear driveUnavailable")
+	}
+
+	// 验证 nil receiver 不 panic
+	var nilSvc *PooledService
+	nilSvc.InvalidateDriveCache(acc.ID)
+	(&PooledService{}).InvalidateDriveCache(acc.ID)
 }
 
-// TestCanDirectInlineMediaThreshold 测试直接内联通道的判定逻辑
+// TestCanDirectInlineMediaThreshold 测试 15 MiB 阈值与视频排除在 canAsyncInlineDriveUpload、RequestNeedsSyncDriveUpload 与 RequestPrefersDrive 上的一致性
 func TestCanDirectInlineMediaThreshold(t *testing.T) {
-	// 空任务
-	if canDirectInlineMedia(nil) {
+	// 1. canAsyncInlineDriveUpload
+	if canAsyncInlineDriveUpload(nil, 0) {
 		t.Errorf("expected false for nil jobs")
 	}
-
-	// 小图片 (1 MiB)
-	smallJob := []uploadJob{
-		{blob: &Blob{MIME: "image/png", Data: make([]byte, 1<<20)}},
+	if canAsyncInlineDriveUpload([]inlineMediaUploadJob{}, 0) {
+		t.Errorf("expected false for empty jobs")
 	}
-	if !canDirectInlineMedia(smallJob) {
+	smallImg := []inlineMediaUploadJob{{blob: &Blob{MIME: "image/png", Data: make([]byte, 1<<20)}}}
+	if !canAsyncInlineDriveUpload(smallImg, 1<<20) {
 		t.Errorf("expected true for 1 MiB image")
 	}
+	exactImg := []inlineMediaUploadJob{{blob: &Blob{MIME: "image/jpeg", Data: make([]byte, DirectInlineMediaMaxBytes)}}}
+	if !canAsyncInlineDriveUpload(exactImg, DirectInlineMediaMaxBytes) {
+		t.Errorf("expected true for exact 15 MiB image")
+	}
+	exactPDF := []inlineMediaUploadJob{{blob: &Blob{MIME: "application/pdf", Data: make([]byte, DirectInlineMediaMaxBytes)}}}
+	if !canAsyncInlineDriveUpload(exactPDF, DirectInlineMediaMaxBytes) {
+		t.Errorf("expected true for exact 15 MiB PDF")
+	}
+	overLimit := []inlineMediaUploadJob{{blob: &Blob{MIME: "image/jpeg", Data: make([]byte, DirectInlineMediaMaxBytes+1)}}}
+	if canAsyncInlineDriveUpload(overLimit, DirectInlineMediaMaxBytes+1) {
+		t.Errorf("expected false for 15 MiB + 1 byte image")
+	}
+	multiOK := []inlineMediaUploadJob{
+		{blob: &Blob{MIME: "image/png", Data: make([]byte, 10<<20)}},
+		{blob: &Blob{MIME: "application/pdf", Data: make([]byte, 5<<20)}},
+	}
+	if !canAsyncInlineDriveUpload(multiOK, 15<<20) {
+		t.Errorf("expected true for 10 MiB + 5 MiB = 15 MiB batch")
+	}
+	if canAsyncInlineDriveUpload(multiOK, (15<<20)+1) {
+		t.Errorf("expected false when pendingBytes > 15 MiB")
+	}
+	// 视频即便很小也不走直接内联加后台上传
+	for _, mimeType := range []string{"video/mp4", "VIDEO/WEBM"} {
+		videoJob := []inlineMediaUploadJob{{blob: &Blob{MIME: mimeType, Data: make([]byte, 100<<10)}}}
+		if canAsyncInlineDriveUpload(videoJob, 100<<10) {
+			t.Errorf("expected false for %s", mimeType)
+		}
+	}
+	mixedVideo := []inlineMediaUploadJob{
+		{blob: &Blob{MIME: "image/png", Data: make([]byte, 1<<20)}},
+		{blob: &Blob{MIME: "video/mp4", Data: make([]byte, 1<<10)}},
+	}
+	if canAsyncInlineDriveUpload(mixedVideo, (1<<20)+(1<<10)) {
+		t.Errorf("expected false when any job is video")
+	}
 
-	// 14 MiB 图片
-	nearLimitJobs := []uploadJob{
-		{blob: &Blob{MIME: "image/jpeg", Data: make([]byte, 14<<20)}},
+	// 2. RequestNeedsSyncDriveUpload（严格对齐 canAsyncInlineDriveUpload，含同内容去重）
+	if RequestNeedsSyncDriveUpload([]Content{{Role: RoleUser, Parts: []Part{{Text: "hello"}}}}, false) {
+		t.Errorf("text-only should not need sync Drive upload")
 	}
-	if !canDirectInlineMedia(nearLimitJobs) {
-		t.Errorf("expected true for 14 MiB image")
+	img10m := NewBlob("image/png", make([]byte, 10<<20))
+	pdf5m := NewBlob("application/pdf", make([]byte, 5<<20))
+	pdf1b := NewBlob("application/pdf", []byte("x"))
+	smallVid := NewBlob("video/mp4", []byte("mp4-bytes"))
+	img16m := NewBlob("image/png", make([]byte, 16<<20))
+
+	// 重复的 10 MiB 图片去重后仍 <= 15 MiB
+	dup10m := []Content{{Role: RoleUser, Parts: []Part{
+		{InlineData: img10m, DisplayName: "same.png"},
+		{InlineData: img10m, DisplayName: "same.png"},
+	}}}
+	if RequestNeedsSyncDriveUpload(dup10m, false) {
+		t.Errorf("deduplicated 10 MiB image should not need sync Drive upload")
+	}
+	// 10 MiB + 5 MiB = 15 MiB 边界不需同步上传；再加 1 字节超过 15 MiB 需要同步上传
+	exact15mContents := []Content{{Role: RoleUser, Parts: []Part{
+		{InlineData: img10m, DisplayName: "a.png"},
+		{InlineData: pdf5m, DisplayName: "b.pdf"},
+	}}}
+	if RequestNeedsSyncDriveUpload(exact15mContents, false) {
+		t.Errorf("exact 15 MiB batch should not need sync Drive upload")
+	}
+	over15mContents := []Content{{Role: RoleUser, Parts: []Part{
+		{InlineData: img10m, DisplayName: "a.png"},
+		{InlineData: pdf5m, DisplayName: "b.pdf"},
+		{InlineData: pdf1b, DisplayName: "c.pdf"},
+	}}}
+	if !RequestNeedsSyncDriveUpload(over15mContents, false) {
+		t.Errorf("15 MiB + 1 byte batch should need sync Drive upload")
+	}
+	// 视频无论多小都需要同步上传
+	vidContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: smallVid, DisplayName: "clip.mp4"}}}}
+	if !RequestNeedsSyncDriveUpload(vidContents, false) || !RequestNeedsSyncDriveUpload(vidContents, true) {
+		t.Errorf("video should always need sync Drive upload")
+	}
+	// keepImages=true 跳过 InteractionInlineMIME 图片，非图片立即需要同步上传
+	bigImgContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: img16m, DisplayName: "big.png"}}}}
+	if !RequestNeedsSyncDriveUpload(bigImgContents, false) {
+		t.Errorf("16 MiB image with keepImages=false should need sync Drive upload")
+	}
+	if RequestNeedsSyncDriveUpload(bigImgContents, true) {
+		t.Errorf("image/png with keepImages=true should be skipped by InteractionInlineMIME")
+	}
+	smallPDFContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: pdf1b, DisplayName: "tiny.pdf"}}}}
+	if RequestNeedsSyncDriveUpload(smallPDFContents, false) {
+		t.Errorf("tiny PDF with keepImages=false should not need sync Drive upload")
+	}
+	if !RequestNeedsSyncDriveUpload(smallPDFContents, true) {
+		t.Errorf("tiny PDF with keepImages=true should need sync Drive upload")
 	}
 
-	// 16 MiB 图片 (超过 15 MiB 阈值)
-	overLimitJobs := []uploadJob{
-		{blob: &Blob{MIME: "image/jpeg", Data: make([]byte, 16<<20)}},
+	// 3. RequestPrefersDrive（视频或总字节 > 15 MiB 优先选 Drive 账户）
+	if RequestPrefersDrive(exact15mContents, false) {
+		t.Errorf("exact 15 MiB non-video should not prefer Drive")
 	}
-	if canDirectInlineMedia(overLimitJobs) {
-		t.Errorf("expected false for 16 MiB image")
+	if !RequestPrefersDrive(over15mContents, false) {
+		t.Errorf("15 MiB + 1 byte should prefer Drive")
 	}
-
-	// 视频即便很小也不走直接内联 (需要 Drive 播放/时序处理)
-	videoJob := []uploadJob{
-		{blob: &Blob{MIME: "video/mp4", Data: make([]byte, 100<<10)}},
+	if !RequestPrefersDrive(vidContents, false) || !RequestPrefersDrive(vidContents, true) {
+		t.Errorf("small video should prefer Drive")
 	}
-	if canDirectInlineMedia(videoJob) {
-		t.Errorf("expected false for video MIME")
+	if RequestPrefersDrive(bigImgContents, true) {
+		t.Errorf("image/png with keepImages=true should be skipped in RequestPrefersDrive")
+	}
+	if !RequestPrefersDrive(bigImgContents, false) {
+		t.Errorf("16 MiB image with keepImages=false should prefer Drive")
+	}
+	bigPDFContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/pdf", make([]byte, DirectInlineMediaMaxBytes+1)), DisplayName: "big.pdf"}}}}
+	if !RequestPrefersDrive(bigPDFContents, true) {
+		t.Errorf(">15 MiB PDF with keepImages=true should prefer Drive")
 	}
 }
 
@@ -734,8 +811,8 @@ func TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth(t *testing.T) {
 		}
 		defer func() { _ = copies.Cleanup() }()
 
-		if !client.isDriveAuthMissing("acc-folder-noauth") {
-			t.Errorf("expected isDriveAuthMissing to be true after GetAppFolder unauthorized_client")
+		if unavailable, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavailable || quota {
+			t.Errorf("expected pool.driveUnavailableState=(true,false) after GetAppFolder unauthorized_client, got (%v,%v)", unavailable, quota)
 		}
 		if rewritten[0].Parts[0].InlineData == nil || rewritten[0].Parts[0].File != nil {
 			t.Errorf("expected part to remain inline on fallback, got %+v", rewritten[0].Parts[0])
@@ -899,6 +976,7 @@ func TestUploadInlineMediaCanceledAfterBeforeUpload(t *testing.T) {
 		t.Fatalf("expected beforeUpload called once, got %d", mockRuntime.beforeCalled)
 	}
 
+	service.waitAsyncInlineUploads()
 	select {
 	case method := <-prewarmRPC:
 		t.Fatalf("unexpected background prewarm RPC call after cancel: %s", method)
@@ -912,51 +990,7 @@ func TestUploadInlineMediaCanceledAfterBeforeUpload(t *testing.T) {
 	}
 }
 
-// TestProofDigestWithPromptHashAndProofAt 验证 ProtectedRequest 在 PromptHash + ProofAt 零拷贝方案下的摘要优先级与 proof 写入位置
-func TestProofDigestWithPromptHashAndProofAt(t *testing.T) {
-	body, proofAt, err := marshalWAAArray([]any{"models/gemini-2.5-flash", "payload", nil, "tail"}, 3)
-	if err != nil {
-		t.Fatalf("marshalWAAArray failed: %v", err)
-	}
-	hash, err := bindingPromptHash(GenerateRequest{
-		Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "hello waa"}}}},
-	})
-	if err != nil {
-		t.Fatalf("bindingPromptHash failed: %v", err)
-	}
-
-	// 1. PromptHash 生效且不依赖 Prompt 原文
-	req := ProtectedRequest{Body: body, ProofAt: proofAt, PromptHash: hash}
-	if got := proofDigest(req); got != hash {
-		t.Fatalf("proofDigest(PromptHash) = %q, want %q", got, hash)
-	}
-
-	// 2. Digest 优先级高于 PromptHash 与 Prompt
-	reqWithDigest := ProtectedRequest{Body: body, ProofAt: proofAt, Digest: "explicit-digest", PromptHash: hash, Prompt: "ignored"}
-	if got := proofDigest(reqWithDigest); got != "explicit-digest" {
-		t.Fatalf("proofDigest(Digest) = %q, want %q", got, "explicit-digest")
-	}
-
-	// 3. 无 Digest 与 PromptHash 时回退到 Prompt 的 SHA-256
-	promptReq := ProtectedRequest{Body: body, ProofAt: proofAt, Prompt: "hello waa"}
-	wantPromptDigest := fmt.Sprintf("%x", sha256.Sum256([]byte("hello waa")))
-	if got := proofDigest(promptReq); got != wantPromptDigest {
-		t.Fatalf("proofDigest(Prompt) = %q, want %q", got, wantPromptDigest)
-	}
-	if wantPromptDigest != hash {
-		t.Fatalf("PromptHash %q != sha256(Prompt) %q", hash, wantPromptDigest)
-	}
-
-	// 4. PreparedProtectedRequest.Payload() 在 ProofAt 处正确写入 proof
-	prepared := PreparedProtectedRequest{Body: body, ProofAt: proofAt, Proof: "test-proof-value"}
-	gotPayload := string(prepared.Payload())
-	wantPayload := `["models/gemini-2.5-flash","payload","test-proof-value","tail"]`
-	if gotPayload != wantPayload {
-		t.Fatalf("Payload() = %s, want %s", gotPayload, wantPayload)
-	}
-}
-
-// TestInlineMediaHitAndAccountFilterStatesAndExpiry 验证 InlineMediaAccounts 跳过停用/受限/需重登账户及过期绑定
+// TestInlineMediaHitAndAccountFilterStatesAndExpiry 验证 InlineMediaAccounts 跳过停用/受限/需重登账户及过期绑定，且空非 nil allowed 返回 nil
 func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
 	now := time.Now().UTC()
 	blob1 := NewBlob("image/png", []byte("filter-state-image-1"))
@@ -970,18 +1004,18 @@ func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
 			},
 		},
 	}
-	keys := ExtractInlineMediaKeys(contents)
-	if len(keys) != 2 {
-		t.Fatalf("expected 2 keys, got %d", len(keys))
+	keys := []inlineMediaKey{
+		inlineMediaKeyOf(contents[0].Parts[0]),
+		inlineMediaKeyOf(contents[0].Parts[1]),
 	}
 
-	makeBinding := func(key InlineMediaKey, usedAt time.Time) ResourceBinding {
+	makeBinding := func(key inlineMediaKey, usedAt time.Time) ResourceBinding {
 		return ResourceBinding{
 			Kind:        "inline-media",
-			Name:        key.Name,
-			MIME:        key.MIME,
-			SHA256:      key.SHA256,
-			DisplayName: key.Name,
+			Name:        key.name,
+			MIME:        key.mime,
+			SHA256:      key.sha256,
+			DisplayName: key.name,
 			CreatedAt:   usedAt,
 			UsedAt:      usedAt,
 		}
@@ -1047,18 +1081,22 @@ func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
 	if got := mixed.InlineMediaAccounts(contents, []string{disabledAcc.ID}); len(got) != 0 {
 		t.Fatalf("InlineMediaAccounts(allowed=[disabled]) = %v, want empty", got)
 	}
+	if got := mixed.InlineMediaAccounts(contents, []string{}); got != nil {
+		t.Fatalf("InlineMediaAccounts(allowed=[]) = %v, want nil", got)
+	}
 }
 
-// TestAppFolderDriveNoAuthNegativeCache 验证 Client.appFolder 与 fetchDriveTokenFor/fetchAppFolderFor 命中 driveNoAuth 负缓存短路，按 (account, authGen) 隔离，过期后重新请求并清除负缓存
+// TestAppFolderDriveNoAuthNegativeCache 验证 AccountPool.driveUnavailable 负缓存短路、按 (account, authGen) 隔离、TTL 过期与清除后恢复正常上传及正缓存
 func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 	ctx := context.Background()
-	var calls int
-	deny := true
+	var rpcCalls atomic.Int32
+	var deny atomic.Bool
+	deny.Store(true)
 
-	transport := &testRPCTransport{
+	base := &testRPCTransport{
 		handler: func(req RPCRequest) (*RPCResponse, error) {
-			calls++
-			if deny {
+			rpcCalls.Add(1)
+			if deny.Load() && (req.Method == "GetAppFolder" || req.Method == "GenerateAccessToken") {
 				return nil, &RPCError{
 					Method:     req.Method,
 					StatusCode: http.StatusUnauthorized,
@@ -1080,92 +1118,90 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 			}, nil
 		},
 	}
+	transport := &testDriveRPCTransport{testRPCTransport: base}
+	acc := &Account{
+		ID:      "acc-drive-noauth",
+		Config:  AccountConfig{Enabled: true},
+		State:   AccountReady,
+		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+	}
+	pool := NewAccountPool([]*Account{acc}, 2)
 	client := NewClient(ClientOptions{Transport: transport})
-	const accID = "acc-drive-noauth"
+	service := NewPooledService(pool, client)
 
-	// 1. 首次 GetAppFolder 返回 unauthorized_client 后写入 driveNoAuth 负缓存
-	if _, err := client.appFolder(ctx, accID); !driveAuthorizationMissing(err) {
-		t.Fatalf("first appFolder err = %v, want driveAuthorizationMissing", err)
-	}
-	if calls != 1 {
-		t.Fatalf("RPC calls after first appFolder = %d, want 1", calls)
-	}
-
-	// 2. 第二次调用命中 driveNoAuth 负缓存短路，不再发 RPC
-	if _, err := client.appFolder(ctx, accID); !driveAuthorizationMissing(err) {
-		t.Fatalf("cached appFolder err = %v, want driveAuthorizationMissing", err)
-	} else {
-		var rpcErr *RPCError
-		if !errors.As(err, &rpcErr) || rpcErr.Method != "GetAppFolder" || rpcErr.StatusCode != http.StatusUnauthorized || rpcErr.Code != 16 {
-			t.Fatalf("cached appFolder rpcErr = %+v, want GetAppFolder 401 code 16", rpcErr)
-		}
-	}
-	if calls != 1 {
-		t.Fatalf("RPC calls after negative-cached appFolder = %d, want 1", calls)
-	}
-
-	// 3. GenerateAccessToken 写入的 driveNoAuth 也能让 appFolder 直接短路
-	const accID2 = "acc-drive-noauth-from-token"
-	if _, err := client.GenerateAccessToken(ctx, accID2); !driveAuthorizationMissing(err) {
-		t.Fatalf("GenerateAccessToken err = %v, want driveAuthorizationMissing", err)
-	}
-	callsAfterToken := calls
-	if _, err := client.appFolder(ctx, accID2); !driveAuthorizationMissing(err) {
-		t.Fatalf("appFolder after token noAuth err = %v, want driveAuthorizationMissing", err)
-	}
-	if calls != callsAfterToken {
-		t.Fatalf("appFolder should short-circuit on token driveNoAuth, calls = %d, want %d", calls, callsAfterToken)
-	}
-
-	// 4. 验证 fetchDriveTokenFor / fetchAppFolderFor 按 (account, authGen) 隔离并命中负缓存
-	accScoped := &Account{ID: "acc-scoped-noauth"}
-	callsBeforeScoped := calls
-	if _, err := client.fetchDriveTokenFor(ctx, accScoped.ID, accScoped, 1); !driveAuthorizationMissing(err) {
-		t.Fatalf("fetchDriveTokenFor(gen=1) err = %v, want driveAuthorizationMissing", err)
-	}
-	if calls != callsBeforeScoped+1 {
-		t.Fatalf("RPC calls after fetchDriveTokenFor(gen=1) = %d, want %d", calls, callsBeforeScoped+1)
-	}
-	// 同代次再次调用 fetchDriveTokenFor 与 fetchAppFolderFor 均命中负缓存不发 RPC
-	if _, err := client.fetchDriveTokenFor(ctx, accScoped.ID, accScoped, 1); !driveAuthorizationMissing(err) {
-		t.Fatalf("cached fetchDriveTokenFor(gen=1) err = %v, want driveAuthorizationMissing", err)
-	}
-	if _, err := client.fetchAppFolderFor(ctx, accScoped.ID, accScoped, 1, nil); !driveAuthorizationMissing(err) {
-		t.Fatalf("cached fetchAppFolderFor(gen=1) err = %v, want driveAuthorizationMissing", err)
-	}
-	if calls != callsBeforeScoped+1 {
-		t.Fatalf("scoped negative cache missed, calls = %d, want %d", calls, callsBeforeScoped+1)
-	}
-	// 新认证代次 authGen=2 绕过旧负缓存重新探测并成功清除负缓存
-	deny = false
-	tok, err := client.fetchDriveTokenFor(ctx, accScoped.ID, accScoped, 2)
-	if err != nil || tok != "token-123" {
-		t.Fatalf("fetchDriveTokenFor(gen=2) = (%q, %v), want (token-123, nil)", tok, err)
-	}
-	if client.isDriveAuthMissingFor(accScoped.ID, accScoped, 2) {
-		t.Fatal("expected driveNoAuth cleared after gen=2 success")
-	}
-
-	// 5. 负缓存过期后重新请求成功，写入 appFolders 并删除 driveNoAuth
-	client.driveCacheMu.Lock()
-	client.driveNoAuth[accID] = cachedDriveNoAuth{until: time.Now().Add(-time.Second)}
-	client.driveCacheMu.Unlock()
-
-	folder, err := client.appFolder(ctx, accID)
+	lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
 	if err != nil {
-		t.Fatalf("appFolder after negative cache expiry failed: %v", err)
+		t.Fatalf("AcquireFor failed: %v", err)
 	}
-	if folder != "folder-123" {
-		t.Fatalf("folder = %q, want %q", folder, "folder-123")
+	defer func() { _ = lease.Release() }()
+
+	video1 := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("video/mp4", []byte("vid-noauth-1")), DisplayName: "v1.mp4"}}}}
+
+	// 预置 authGen=0 的 token，使首次探测只发 GetAppFolder 单路请求，避免并发 token 游离 flight 干扰计数
+	client.storeDriveTokenFor(acc.ID, acc, 0, "tok-pre", time.Now())
+
+	// 1. 首次同步上传因 GetAppFolder 返回 unauthorized_client 写入 pool.driveUnavailable 并回退内联
+	rew1, c1, err := service.UploadInlineMediaToLease(ctx, lease, video1, nil, false)
+	if err != nil || rew1[0].Parts[0].InlineData == nil {
+		t.Fatalf("first upload fallback failed: err=%v part=%+v", err, rew1)
 	}
-	if client.isDriveAuthMissing(accID) {
-		t.Fatal("expected driveNoAuth cleared after successful appFolder")
+	_ = c1.Cleanup()
+	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
+		t.Fatalf("driveUnavailableState = (%v,%v), want (true,false)", unavail, quota)
 	}
-	callsAfterSuccess := calls
-	// 6. 再次调用命中 appFolders 正缓存，不发 RPC
-	folder, err = client.appFolder(ctx, accID)
-	if err != nil || folder != "folder-123" || calls != callsAfterSuccess {
-		t.Fatalf("cached positive appFolder: folder=%q err=%v calls=%d want %d", folder, err, calls, callsAfterSuccess)
+	callsAfterFirst := rpcCalls.Load()
+	if callsAfterFirst != 1 {
+		t.Fatalf("expected 1 GetAppFolder RPC call, got %d", callsAfterFirst)
+	}
+
+	// 2. 第二次调用命中 pool.driveUnavailable 负缓存短路，不再发任何 RPC
+	rew2, c2, err := service.UploadInlineMediaToLease(ctx, lease, video1, nil, false)
+	if err != nil || rew2[0].Parts[0].InlineData == nil {
+		t.Fatalf("cached noauth fallback failed: err=%v", err)
+	}
+	_ = c2.Cleanup()
+	if rpcCalls.Load() != callsAfterFirst {
+		t.Fatalf("negative cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterFirst)
+	}
+
+	// 3. authGeneration 递增使旧负缓存自动失效，重新探测成功后写入 token/appFolder 正缓存并完成上传
+	deny.Store(false)
+	pool.mu.Lock()
+	acc.authGeneration++
+	newGen := acc.authGeneration
+	pool.mu.Unlock()
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Fatal("expected authGeneration bump to invalidate driveUnavailable")
+	}
+	lease2, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+	if err != nil {
+		t.Fatalf("AcquireFor(lease2) failed: %v", err)
+	}
+	defer func() { _ = lease2.Release() }()
+
+	rew3, c3, err := service.UploadInlineMediaToLease(ctx, lease2, video1, nil, false)
+	if err != nil || rew3[0].Parts[0].File == nil {
+		t.Fatalf("upload after authGen bump failed: err=%v part=%+v", err, rew3)
+	}
+	_ = c3.Cleanup()
+	if tok := client.cachedDriveTokenFor(acc.ID, acc, newGen); tok != "token-123" {
+		t.Fatalf("cached token = %q, want token-123", tok)
+	}
+	if fld := client.cachedAppFolderFor(acc.ID, acc, newGen); fld != "folder-123" {
+		t.Fatalf("cached appFolder = %q, want folder-123", fld)
+	}
+
+	// 4. 再次查询 fetchDriveTokenFor / fetchAppFolderFor 命中正缓存，零新增 RPC
+	callsAfterSuccess := rpcCalls.Load()
+	if tok, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, newGen); err != nil || tok != "token-123" {
+		t.Fatalf("cached fetchDriveTokenFor = (%q,%v)", tok, err)
+	}
+	if fld, err := client.fetchAppFolderFor(ctx, acc.ID, acc, newGen, nil); err != nil || fld != "folder-123" {
+		t.Fatalf("cached fetchAppFolderFor = (%q,%v)", fld, err)
+	}
+	if rpcCalls.Load() != callsAfterSuccess {
+		t.Fatalf("positive cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterSuccess)
 	}
 }
 
@@ -1318,6 +1354,7 @@ func TestPrewarmInlineMediaDetachedAndDeduplicated(t *testing.T) {
 	close(transport.releaseUpload)
 
 	out2 := <-req2Done
+	service.waitAsyncInlineUploads()
 	if out2.err != nil {
 		t.Fatalf("req2 UploadInlineMediaToLease failed: %v", out2.err)
 	}
@@ -1355,201 +1392,6 @@ func TestPrewarmInlineMediaDetachedAndDeduplicated(t *testing.T) {
 	transport.mu.Unlock()
 	if uploadCallsAfterReq3 != 1 {
 		t.Fatalf("expected no additional UploadDrive on Case 1 cache hit, got %d", uploadCallsAfterReq3)
-	}
-}
-
-// TestPrewarmInlineMediaAsyncStandaloneBindAndConcurrentCase3Idempotent 验证：
-// 1. 独立 prewarmInlineMediaAsync（Case 2 后台预热，无并发 Case 3）上传完成后通过 bindInlineMediaBatchAccount 落盘写入 account.runtime.Resources，且跳过 CheckImage；
-// 2. 并发 Case 2 后台预热与 Case 3 同步上传命中同一 doInlineUpload 时，双侧批量绑定幂等不产生孤儿删除；
-// 3. Case 3 同步上传图片保留并行 CheckImage。
-func TestPrewarmInlineMediaAsyncStandaloneBindAndConcurrentCase3Idempotent(t *testing.T) {
-	ctx := context.Background()
-	var checkImageCalls atomic.Int32
-	base := &testRPCTransport{
-		handler: func(req RPCRequest) (*RPCResponse, error) {
-			switch req.Method {
-			case "GenerateAccessToken":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["standalone-token"]`)),
-				}, nil
-			case "GetAppFolder":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["standalone-folder"]`)),
-				}, nil
-			case "CheckImage":
-				checkImageCalls.Add(1)
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`[]`)),
-				}, nil
-			}
-			return &RPCResponse{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-			}, nil
-		},
-	}
-
-	dir := t.TempDir()
-	runtimePath := filepath.Join(dir, runtimeStateName)
-	acc := &Account{
-		ID:          "acc-prewarm-standalone",
-		Directory:   dir,
-		RuntimePath: runtimePath,
-		Config:      AccountConfig{Enabled: true},
-		State:       AccountReady,
-		Models:      []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-		runtime:     accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-	}
-	pool := NewAccountPool([]*Account{acc}, 2)
-	transport := &blockingDriveRPCTransport{testRPCTransport: base}
-	client := NewClient(ClientOptions{Transport: transport})
-	service := NewPooledService(pool, client)
-
-	// 1. 独立 prewarmInlineMediaAsync（图片 <= 15MiB，无租约后台预热）：落盘绑定且不发 CheckImage
-	imgBlob := NewBlob("image/png", []byte("png-standalone-prewarm-data"))
-	imgContents := []Content{{
-		Role:  RoleUser,
-		Parts: []Part{{InlineData: imgBlob, DisplayName: "standalone.png"}},
-	}}
-	imgKey := inlineMediaKeyOf(imgContents[0].Parts[0])
-	service.prewarmInlineMediaAsync(ctx, acc, acc.authGeneration, []uploadJob{{
-		key:  imgKey,
-		name: "standalone.png",
-		blob: imgBlob,
-	}}, "")
-
-	if got := checkImageCalls.Load(); got != 0 {
-		t.Fatalf("Case 2 standalone prewarm should skip CheckImage, got %d calls", got)
-	}
-	diskState, err := readRuntime(runtimePath)
-	if err != nil {
-		t.Fatalf("readRuntime after standalone prewarm: %v", err)
-	}
-	binding, ok := diskState.Resources["prewarm-file-1"]
-	if !ok || binding.Kind != "inline-media" || binding.SHA256 != imgKey.SHA256 || binding.DisplayName != "standalone.png" {
-		t.Fatalf("expected persisted inline-media binding prewarm-file-1, got %+v", diskState.Resources)
-	}
-
-	// 后续请求应命中 Case 1 缓存，零新增上传
-	lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
-	if err != nil {
-		t.Fatalf("AcquireFor failed: %v", err)
-	}
-	defer func() { _ = lease.Release() }()
-	rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, imgContents, nil, false)
-	if err != nil {
-		t.Fatalf("Case 1 UploadInlineMediaToLease failed: %v", err)
-	}
-	defer func() { _ = copies.Cleanup() }()
-	if rewritten[0].Parts[0].File == nil || rewritten[0].Parts[0].File.ID != "prewarm-file-1" {
-		t.Fatalf("expected Case 1 cache reuse of prewarm-file-1, got %+v", rewritten[0].Parts[0])
-	}
-	transport.mu.Lock()
-	if transport.uploadCalls != 1 {
-		transport.mu.Unlock()
-		t.Fatalf("expected 1 UploadDrive after Case 1 reuse, got %d", transport.uploadCalls)
-	}
-	transport.mu.Unlock()
-
-	// 2. 并发 prewarmInlineMediaAsync + Case 3 同步上传同一附件：共享 flight，双侧批量绑定幂等且不删孤儿
-	releaseShared := make(chan struct{})
-	startedShared := make(chan struct{}, 2)
-	transport.mu.Lock()
-	transport.uploadStarted = startedShared
-	transport.releaseUpload = releaseShared
-	transport.mu.Unlock()
-
-	pdfBlob := NewBlob("application/pdf", []byte("%PDF-1.4 concurrent-idempotent-bind"))
-	pdfContents := []Content{{
-		Role:  RoleUser,
-		Parts: []Part{{InlineData: pdfBlob, DisplayName: "concurrent.pdf"}},
-	}}
-	pdfKey := inlineMediaKeyOf(pdfContents[0].Parts[0])
-
-	prewarmDone := make(chan struct{})
-	go func() {
-		defer close(prewarmDone)
-		service.prewarmInlineMediaAsync(ctx, acc, acc.authGeneration, []uploadJob{{
-			key:  pdfKey,
-			name: "concurrent.pdf",
-			blob: pdfBlob,
-		}}, "")
-	}()
-	select {
-	case <-startedShared:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for concurrent prewarm UploadDrive")
-	}
-
-	type syncRes struct {
-		contents []Content
-		copies   *TemporaryFileCopies
-		err      error
-	}
-	case3Done := make(chan syncRes, 1)
-	go func() {
-		c, cp, uerr := service.UploadInlineMediaToLease(ctx, lease, pdfContents, nil, true)
-		case3Done <- syncRes{contents: c, copies: cp, err: uerr}
-	}()
-
-	time.Sleep(30 * time.Millisecond)
-	close(releaseShared)
-
-	<-prewarmDone
-	res3 := <-case3Done
-	if res3.err != nil {
-		t.Fatalf("concurrent Case 3 UploadInlineMediaToLease failed: %v", res3.err)
-	}
-	defer func() { _ = res3.copies.Cleanup() }()
-	if res3.contents[0].Parts[0].File == nil || res3.contents[0].Parts[0].File.ID != "prewarm-file-2" {
-		t.Fatalf("concurrent Case 3 expected prewarm-file-2, got %+v", res3.contents[0].Parts[0])
-	}
-
-	transport.mu.Lock()
-	concurrentUploads := transport.uploadCalls
-	deletedCount := len(transport.deletedIDs)
-	transport.uploadStarted = nil
-	transport.releaseUpload = nil
-	transport.mu.Unlock()
-	if concurrentUploads != 2 {
-		t.Fatalf("expected exactly 2 total UploadDrive calls after concurrent dedup, got %d", concurrentUploads)
-	}
-	if deletedCount != 0 {
-		t.Fatalf("expected 0 orphan deletes on idempotent concurrent bind, got %d", deletedCount)
-	}
-	diskState2, err := readRuntime(runtimePath)
-	if err != nil {
-		t.Fatalf("readRuntime after concurrent bind: %v", err)
-	}
-	if got, ok := diskState2.Resources["prewarm-file-2"]; !ok || got.Kind != "inline-media" || got.SHA256 != pdfKey.SHA256 {
-		t.Fatalf("expected persisted prewarm-file-2 binding, got %+v", diskState2.Resources)
-	}
-
-	// 3. Case 3 同步上传图片（checkImage=true）必须保留 CheckImage 调用
-	case3ImgBlob := NewBlob("image/png", []byte("png-case3-check-image"))
-	case3Key := inlineMediaKeyOf(Part{InlineData: case3ImgBlob, DisplayName: "case3.png"})
-	state := &driveUploadState{token: "standalone-token", folder: "standalone-folder", tokenFromCache: true, folderFromCache: true}
-	uploadedImg, err := service.uploadInlineJob(ctx, transport, acc.ID, acc, acc.authGeneration, state, uploadJob{
-		key:  case3Key,
-		name: "case3.png",
-		blob: case3ImgBlob,
-	}, true)
-	if err != nil || uploadedImg.ID == "" {
-		t.Fatalf("Case 3 uploadInlineJob(checkImage=true) failed: file=%+v err=%v", uploadedImg, err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for checkImageCalls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := checkImageCalls.Load(); got == 0 {
-		t.Fatal("expected Case 3 image upload to trigger CheckImage")
 	}
 }
 
@@ -1893,6 +1735,54 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 		transport.mu.Unlock()
 		if len(deleted) != 1 || deleted[0] != "owned-by-other" {
 			t.Fatalf("expected orphan file owned-by-other to be deleted by bindOrCleanupInlineJobs, got %v", deleted)
+		}
+	})
+
+	t.Run("non-DriveTransport returns error instead of panicking", func(t *testing.T) {
+		base := &testRPCTransport{
+			handler: func(req RPCRequest) (*RPCResponse, error) {
+				switch req.Method {
+				case "GenerateAccessToken":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`["tok"]`)),
+					}, nil
+				case "GetAppFolder":
+					return &RPCResponse{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+						Body:       io.NopCloser(strings.NewReader(`["fld"]`)),
+					}, nil
+				}
+				return &RPCResponse{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+				}, nil
+			},
+		}
+		acc := &Account{
+			ID:      "acc-no-drive-tr",
+			Config:  AccountConfig{Enabled: true},
+			State:   AccountReady,
+			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+		}
+		pool := NewAccountPool([]*Account{acc}, 1)
+		service := NewPooledService(pool, NewClient(ClientOptions{Transport: base}))
+		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
+		if err != nil {
+			t.Fatalf("AcquireFor failed: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		contents := []Content{{
+			Role:  RoleUser,
+			Parts: []Part{{InlineData: NewBlob("video/mp4", []byte("vid")), DisplayName: "v.mp4"}},
+		}}
+		if _, _, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false); err == nil {
+			t.Fatal("expected error when transport does not implement DriveTransport")
 		}
 	})
 }

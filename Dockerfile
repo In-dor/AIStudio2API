@@ -8,7 +8,7 @@ RUN npx vp build
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS build
 ARG TARGETARCH
 ARG ZIG=0.16.0
-ARG SPIDERMONKEY=v159.0-aistudio2api.4
+ARG SPIDERMONKEY=v159.0-aistudio2api.7
 ARG LIBWEBP=v1.6.0-aistudio2api.1
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/* \
     && mkdir /opt/spidermonkey /opt/libwebp \
@@ -22,12 +22,15 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 COPY --from=web /src/internal/webui/dist internal/webui/dist
+ARG VERSION=v0.4.0
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/root/.cache/zig \
     target=$([ "$TARGETARCH" = arm64 ] && echo aarch64 || echo x86_64) \
+    && link="" \
+    && if [ -n "$VERSION" ]; then link="-X github.com/Mag1cFall/AIStudio2API/internal/app.version=$VERSION"; fi \
     && CGO_ENABLED=1 GOOS=linux GOARCH=$TARGETARCH \
     CC="/opt/zig/zig cc -target $target-linux-musl" CXX="/opt/zig/zig c++ -target $target-linux-musl" \
     CGO_CPPFLAGS="-I/opt/spidermonkey/include -I/opt/libwebp/include" CGO_LDFLAGS="-L/opt/spidermonkey/lib -L/opt/libwebp/lib" \
-    go build -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections'" -o /out/aistudio2api ./cmd/aistudio2api
+    go build -trimpath -tags netgo,osusergo -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections' $link" -o /out/aistudio2api ./cmd/aistudio2api
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -59,7 +62,11 @@ ARG TARGETARCH
 COPY release/linux-$TARGETARCH/aistudio2api /usr/local/bin/aistudio2api
 
 FROM runtime-slim AS slim
+ARG VERSION=v0.4.0
+LABEL org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/aistudio2api /usr/local/bin/aistudio2api
 
 FROM runtime
+ARG VERSION=v0.4.0
+LABEL org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/aistudio2api /usr/local/bin/aistudio2api

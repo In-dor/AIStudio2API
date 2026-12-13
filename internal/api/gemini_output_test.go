@@ -181,7 +181,7 @@ func TestDecodeGeminiJSON_InlineDataSnakeCase(t *testing.T) {
 	if parts[0].InlineData.MIME != "image/png" {
 		t.Errorf("expected MIME image/png, got %s", parts[0].InlineData.MIME)
 	}
-	if string(parts[0].InlineData.Data) != "\x89PNG\r\n\x1a\n" {
-		t.Errorf("expected PNG header, got %q", string(parts[0].InlineData.Data))
+	if string(parts[0].InlineData.Bytes()) != "\x89PNG\r\n\x1a\n" {
+		t.Errorf("expected PNG header, got %q", string(parts[0].InlineData.Bytes()))
 	}
 }
