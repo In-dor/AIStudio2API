@@ -9,3 +9,14 @@ internal/webui/dist/
 aistudio2api
 spidermonkey/
 libwebp/
+.git/
+.github/
+docs/
+build/
+scripts/
+README*.md
+LICENSE
+docker-compose.yml
+.env.example
+.gitignore
+.gitattributes

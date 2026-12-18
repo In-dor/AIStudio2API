@@ -236,6 +236,10 @@ export default defineConfig({
       algorithms: [defineAlgorithm('zstandard')],
       exclude: /index\.html$|\.woff2$/,
       deleteOriginalAssets: true,
+      scheduler: {
+        limit: 1,
+        isHighMemory: () => true,
+      },
     }),
   ],
   worker: {
