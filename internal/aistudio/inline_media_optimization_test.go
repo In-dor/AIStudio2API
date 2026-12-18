@@ -216,7 +216,7 @@ func (p stubPageCatalogErrorProvider) PageCatalog(_ context.Context, _ string, _
 	return camoufoxnative.PageCatalog{}, p.err
 }
 
-// TestClientDriveCachingAndNoAuthMemoization 测试 fetchDriveTokenFor/fetchAppFolderFor 缓存、AccountPool.driveUnavailable authGeneration 失效与服务/号池清理入口
+// TestClientDriveCachingAndNoAuthMemoization 测试 fetchDriveTokenFor/fetchAppFolderFor 缓存、AccountPool.driveFull authGeneration 失效、持久化 DriveDenied/DriveGranted 与服务/号池清理入口
 func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	ctx := context.Background()
 
@@ -291,14 +291,20 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected exactly 1 GetAppFolder call, got %d", folderCalls)
 	}
 
-	// 3. 测试 PooledService.InvalidateDriveCache 同时清理 client 缓存与 pool.driveUnavailable
-	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	// 3. 测试 PooledService.InvalidateDriveCache 同时清理 client 缓存与持久化 DriveDenied，但保留 DriveGranted
+	pool.recordDriveAccess(acc, DriveDenied)
 	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
 		t.Fatalf("driveUnavailableState before invalidate = (%v,%v), want (true,false)", unavail, quota)
 	}
 	service.InvalidateDriveCache(acc.ID)
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Errorf("expected InvalidateDriveCache to clear pool.driveUnavailable")
+		t.Errorf("expected InvalidateDriveCache to clear DriveDenied")
+	}
+	pool.mu.Lock()
+	driveAfterInvalidate := acc.runtime.Drive
+	pool.mu.Unlock()
+	if driveAfterInvalidate != "" {
+		t.Errorf("expected InvalidateDriveCache to reset DriveDenied to empty, got %q", driveAfterInvalidate)
 	}
 	if _, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration); err != nil {
 		t.Fatalf("fetchDriveTokenFor after invalidate failed: %v", err)
@@ -313,62 +319,103 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	if generateCallsAfterInvalidate != 2 || folderCallsAfterInvalidate != 2 {
 		t.Errorf("expected 2 token & folder calls after invalidate, got token=%d folder=%d", generateCallsAfterInvalidate, folderCallsAfterInvalidate)
 	}
+	pool.recordDriveAccess(acc, DriveGranted)
+	service.InvalidateDriveCache(acc.ID)
+	pool.mu.Lock()
+	grantedAfterInvalidate := acc.runtime.Drive
+	pool.mu.Unlock()
+	if grantedAfterInvalidate != DriveGranted {
+		t.Errorf("expected InvalidateDriveCache to preserve DriveGranted, got %q", grantedAfterInvalidate)
+	}
 
-	// 4. 测试 AccountPool.driveUnavailable 跟踪 authGeneration：代次变更后旧标记自动失效
-	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	// 4. 测试方案 A：内存 markDriveFull 跟踪 authGeneration 并在代次变更或 TTL 到期后失效；持久化 DriveDenied 不随 authGeneration++ 失效
+	pool.markDriveFull(acc)
+	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || !quota {
+		t.Fatalf("driveUnavailableState(full) = (%v,%v), want (true,true)", unavail, quota)
+	}
 	pool.mu.Lock()
 	acc.authGeneration++
 	pool.mu.Unlock()
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Errorf("expected authGeneration bump to invalidate prior driveUnavailable mark")
+		t.Errorf("expected authGeneration bump to invalidate prior driveFull mark")
 	}
-	// 新代次重新写入配额满标记，并在 TTL 到期后自动清除
-	pool.markDriveUnavailable(acc, driveQuotaUnavailableTTL, true)
+	// 新代次重新写入配额满标记，并在 driveQuotaFullTTL 到期后自动清除
+	pool.markDriveFull(acc)
 	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || !quota {
 		t.Fatalf("driveUnavailableState(quota) = (%v,%v), want (true,true)", unavail, quota)
 	}
-	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now().Add(driveQuotaUnavailableTTL+time.Second)); unavail {
-		t.Errorf("expected driveUnavailableState to expire after TTL")
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now().Add(driveQuotaFullTTL+time.Second)); unavail {
+		t.Errorf("expected driveUnavailableState to expire after driveQuotaFullTTL")
+	}
+	// 持久化 DriveDenied 不随 authGeneration++ 失效
+	pool.recordDriveAccess(acc, DriveDenied)
+	pool.mu.Lock()
+	acc.authGeneration++
+	pool.mu.Unlock()
+	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
+		t.Errorf("expected persistent DriveDenied to survive authGeneration bump, got (%v,%v)", unavail, quota)
 	}
 
-	// 5. 测试 ClearAccountState、RefreshAccountModels、RefreshAccountState(wait=true) 与 VerifyAccount 清理 driveUnavailable
-	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	// 5. 测试 ClearAccountState、RefreshAccountModels、RefreshAccountState(wait=true) 与 VerifyAccount 清理 driveFull / DriveDenied，且不抹掉 DriveGranted
+	pool.recordDriveAccess(acc, DriveDenied)
+	pool.markDriveFull(acc)
 	if err := pool.ClearAccountState(acc.ID); err != nil {
 		t.Fatalf("ClearAccountState failed: %v", err)
 	}
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Errorf("expected ClearAccountState to clear driveUnavailable")
+		t.Errorf("expected ClearAccountState to clear driveFull and DriveDenied")
+	}
+	pool.mu.Lock()
+	driveAfterClear := acc.runtime.Drive
+	pool.mu.Unlock()
+	if driveAfterClear != "" {
+		t.Errorf("expected ClearAccountState to reset DriveDenied to empty, got %q", driveAfterClear)
+	}
+	pool.recordDriveAccess(acc, DriveGranted)
+	pool.markDriveFull(acc)
+	if err := pool.ClearAccountState(acc.ID); err != nil {
+		t.Fatalf("ClearAccountState(DriveGranted) failed: %v", err)
+	}
+	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
+		t.Errorf("expected ClearAccountState to clear driveFull even when DriveGranted")
+	}
+	pool.mu.Lock()
+	grantedAfterClear := acc.runtime.Drive
+	pool.mu.Unlock()
+	if grantedAfterClear != DriveGranted {
+		t.Errorf("expected ClearAccountState to preserve DriveGranted, got %q", grantedAfterClear)
 	}
 
-	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	pool.recordDriveAccess(acc, DriveDenied)
 	if _, err := service.RefreshAccountModels(ctx, acc.ID, false); !errors.Is(err, catalogErr) {
 		t.Fatalf("RefreshAccountModels err = %v, want %v", err, catalogErr)
 	}
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Errorf("expected RefreshAccountModels to clear driveUnavailable")
+		t.Errorf("expected RefreshAccountModels to clear DriveDenied")
 	}
 
 	// RefreshAccountState(wait=false) 不主动清空，wait=true 清空
-	pool.markDriveUnavailable(acc, driveAuthUnavailableTTL, false)
+	pool.recordDriveAccess(acc, DriveDenied)
 	if _, err := service.RefreshAccountState(ctx, acc.ID, false); !errors.Is(err, catalogErr) {
 		t.Fatalf("RefreshAccountState(wait=false) err = %v, want %v", err, catalogErr)
 	}
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail {
-		t.Errorf("expected RefreshAccountState(wait=false) to preserve driveUnavailable")
+		t.Errorf("expected RefreshAccountState(wait=false) to preserve DriveDenied")
 	}
 	if _, err := service.RefreshAccountState(ctx, acc.ID, true); !errors.Is(err, catalogErr) {
 		t.Fatalf("RefreshAccountState(wait=true) err = %v, want %v", err, catalogErr)
 	}
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Errorf("expected RefreshAccountState(wait=true) to clear driveUnavailable")
+		t.Errorf("expected RefreshAccountState(wait=true) to clear DriveDenied")
 	}
 
-	pool.markDriveUnavailable(acc, driveQuotaUnavailableTTL, true)
+	pool.markDriveFull(acc)
+	pool.recordDriveAccess(acc, DriveDenied)
 	if err := service.VerifyAccount(ctx, acc.ID); !errors.Is(err, catalogErr) {
 		t.Fatalf("VerifyAccount err = %v, want %v", err, catalogErr)
 	}
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Errorf("expected VerifyAccount to clear driveUnavailable")
+		t.Errorf("expected VerifyAccount to clear driveFull and DriveDenied")
 	}
 
 	// 验证 nil receiver 不 panic
@@ -466,13 +513,21 @@ func TestCanDirectInlineMediaThreshold(t *testing.T) {
 	if !RequestNeedsSyncDriveUpload(vidContents, false) || !RequestNeedsSyncDriveUpload(vidContents, true) {
 		t.Errorf("video should always need sync Drive upload")
 	}
-	// keepImages=true 跳过 InteractionInlineMIME 图片，非图片立即需要同步上传
+	// keepImages=true 跳过 interactionInline 可内联图片及模型轮音频，其余非内联附件立即需要同步上传
 	bigImgContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: img16m, DisplayName: "big.png"}}}}
 	if !RequestNeedsSyncDriveUpload(bigImgContents, false) {
 		t.Errorf("16 MiB image with keepImages=false should need sync Drive upload")
 	}
 	if RequestNeedsSyncDriveUpload(bigImgContents, true) {
-		t.Errorf("image/png with keepImages=true should be skipped by InteractionInlineMIME")
+		t.Errorf("image/png with keepImages=true should be skipped by interactionInline")
+	}
+	assistantAudioContents := []Content{{Role: RoleAssistant, Parts: []Part{{InlineData: NewBlob("audio/mpeg", make([]byte, DirectInlineMediaMaxBytes+1)), DisplayName: "reply.mp3"}}}}
+	if RequestNeedsSyncDriveUpload(assistantAudioContents, true) {
+		t.Errorf("RoleAssistant audio/* with keepImages=true should be skipped by interactionInline")
+	}
+	userAudioContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("audio/mpeg", []byte("mp3")), DisplayName: "prompt.mp3"}}}}
+	if !RequestNeedsSyncDriveUpload(userAudioContents, true) {
+		t.Errorf("RoleUser audio/* with keepImages=true should need sync Drive upload")
 	}
 	smallPDFContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: pdf1b, DisplayName: "tiny.pdf"}}}}
 	if RequestNeedsSyncDriveUpload(smallPDFContents, false) {
@@ -482,7 +537,7 @@ func TestCanDirectInlineMediaThreshold(t *testing.T) {
 		t.Errorf("tiny PDF with keepImages=true should need sync Drive upload")
 	}
 
-	// 3. RequestPrefersDrive（视频或总字节 > 15 MiB 优先选 Drive 账户）
+	// 3. RequestPrefersDrive（视频或总字节 > 15 MiB 优先选 Drive 账户）与 RequestDriveRequirement（仅看 200 MiB 硬限与 keepImages 非内联）
 	if RequestPrefersDrive(exact15mContents, false) {
 		t.Errorf("exact 15 MiB non-video should not prefer Drive")
 	}
@@ -492,8 +547,20 @@ func TestCanDirectInlineMediaThreshold(t *testing.T) {
 	if !RequestPrefersDrive(vidContents, false) || !RequestPrefersDrive(vidContents, true) {
 		t.Errorf("small video should prefer Drive")
 	}
+	if reqErr := RequestDriveRequirement(vidContents, false); reqErr != nil {
+		t.Errorf("<=200 MiB video with keepImages=false should not be a hard Drive requirement, got %v", reqErr)
+	}
+	if reqErr := RequestDriveRequirement(vidContents, true); reqErr == nil || !reqErr.InlineUnsupported {
+		t.Errorf("video with keepImages=true should require Drive with InlineUnsupported, got %v", reqErr)
+	}
 	if RequestPrefersDrive(bigImgContents, true) {
 		t.Errorf("image/png with keepImages=true should be skipped in RequestPrefersDrive")
+	}
+	if RequestPrefersDrive(assistantAudioContents, true) {
+		t.Errorf("RoleAssistant audio/* with keepImages=true should be skipped in RequestPrefersDrive")
+	}
+	if reqErr := RequestDriveRequirement(assistantAudioContents, true); reqErr != nil {
+		t.Errorf("RoleAssistant audio/* with keepImages=true should not require Drive, got %v", reqErr)
 	}
 	if !RequestPrefersDrive(bigImgContents, false) {
 		t.Errorf("16 MiB image with keepImages=false should prefer Drive")
@@ -1086,7 +1153,7 @@ func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
 	}
 }
 
-// TestAppFolderDriveNoAuthNegativeCache 验证 AccountPool.driveUnavailable 负缓存短路、按 (account, authGen) 隔离、TTL 过期与清除后恢复正常上传及正缓存
+// TestAppFolderDriveNoAuthNegativeCache 验证持久化 DriveDenied 短路、不随 authGeneration 失效、经 InvalidateDriveCache 清除后恢复正常上传并写入正缓存与 DriveGranted
 func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 	ctx := context.Background()
 	var rpcCalls atomic.Int32
@@ -1141,7 +1208,7 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 	// 预置 authGen=0 的 token，使首次探测只发 GetAppFolder 单路请求，避免并发 token 游离 flight 干扰计数
 	client.storeDriveTokenFor(acc.ID, acc, 0, "tok-pre", time.Now())
 
-	// 1. 首次同步上传因 GetAppFolder 返回 unauthorized_client 写入 pool.driveUnavailable 并回退内联
+	// 1. 首次同步上传因 GetAppFolder 返回 unauthorized_client 写入持久化 DriveDenied 并回退内联
 	rew1, c1, err := service.UploadInlineMediaToLease(ctx, lease, video1, nil, false)
 	if err != nil || rew1[0].Parts[0].InlineData == nil {
 		t.Fatalf("first upload fallback failed: err=%v part=%+v", err, rew1)
@@ -1155,7 +1222,7 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 		t.Fatalf("expected 1 GetAppFolder RPC call, got %d", callsAfterFirst)
 	}
 
-	// 2. 第二次调用命中 pool.driveUnavailable 负缓存短路，不再发任何 RPC
+	// 2. 第二次调用命中持久化 DriveDenied 短路，不再发任何 RPC
 	rew2, c2, err := service.UploadInlineMediaToLease(ctx, lease, video1, nil, false)
 	if err != nil || rew2[0].Parts[0].InlineData == nil {
 		t.Fatalf("cached noauth fallback failed: err=%v", err)
@@ -1165,14 +1232,18 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 		t.Fatalf("negative cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterFirst)
 	}
 
-	// 3. authGeneration 递增使旧负缓存自动失效，重新探测成功后写入 token/appFolder 正缓存并完成上传
+	// 3. 持久化 DriveDenied 不随 authGeneration++ 失效，经 InvalidateDriveCache 清除后重新探测成功并写入 token/appFolder 正缓存与 DriveGranted
 	deny.Store(false)
 	pool.mu.Lock()
 	acc.authGeneration++
 	newGen := acc.authGeneration
 	pool.mu.Unlock()
+	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
+		t.Fatalf("expected persistent DriveDenied to survive authGeneration bump, got (%v,%v)", unavail, quota)
+	}
+	service.InvalidateDriveCache(acc.ID)
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Fatal("expected authGeneration bump to invalidate driveUnavailable")
+		t.Fatal("expected InvalidateDriveCache to clear persistent DriveDenied")
 	}
 	lease2, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
 	if err != nil {
@@ -1182,7 +1253,7 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 
 	rew3, c3, err := service.UploadInlineMediaToLease(ctx, lease2, video1, nil, false)
 	if err != nil || rew3[0].Parts[0].File == nil {
-		t.Fatalf("upload after authGen bump failed: err=%v part=%+v", err, rew3)
+		t.Fatalf("upload after InvalidateDriveCache failed: err=%v part=%+v", err, rew3)
 	}
 	_ = c3.Cleanup()
 	if tok := client.cachedDriveTokenFor(acc.ID, acc, newGen); tok != "token-123" {
@@ -1192,7 +1263,7 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 		t.Fatalf("cached appFolder = %q, want folder-123", fld)
 	}
 
-	// 4. 再次查询 fetchDriveTokenFor / fetchAppFolderFor 命中正缓存，零新增 RPC
+	// 4. 再次查询 fetchDriveTokenFor / fetchAppFolderFor 命中正缓存，零新增 RPC，且上传成功后记录 DriveGranted 并受 InvalidateDriveCache 保护
 	callsAfterSuccess := rpcCalls.Load()
 	if tok, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, newGen); err != nil || tok != "token-123" {
 		t.Fatalf("cached fetchDriveTokenFor = (%q,%v)", tok, err)
@@ -1202,6 +1273,19 @@ func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
 	}
 	if rpcCalls.Load() != callsAfterSuccess {
 		t.Fatalf("positive cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterSuccess)
+	}
+	pool.mu.Lock()
+	driveState := acc.runtime.Drive
+	pool.mu.Unlock()
+	if driveState != DriveGranted {
+		t.Fatalf("expected DriveGranted after successful Drive upload, got %q", driveState)
+	}
+	service.InvalidateDriveCache(acc.ID)
+	pool.mu.Lock()
+	driveAfterInvalidate := acc.runtime.Drive
+	pool.mu.Unlock()
+	if driveAfterInvalidate != DriveGranted {
+		t.Fatalf("expected InvalidateDriveCache to preserve DriveGranted, got %q", driveAfterInvalidate)
 	}
 }
 

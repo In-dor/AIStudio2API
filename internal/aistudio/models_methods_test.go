@@ -184,4 +184,30 @@ func TestModelMethodsNeverSerializeNull(t *testing.T) {
 	if cached[0].ID != "genie-4" || len(cached[0].Methods) != 0 {
 		t.Fatalf("CachedModels shared[0]=%+v want genie-4 with empty non-nil Methods", cached[0])
 	}
+
+	// 验证 LiveInteractionModel（live_route + interaction_stream）在 row[7] = nil 时，
+	// ParseModels 自动补全 []string{"bidiGenerateContent"}，与 nonNilStrings 保护共存无冲突
+	liveInteractionRow := make([]any, 83)
+	liveInteractionRow[0] = "models/gemini-live-interaction"
+	liveInteractionRow[2] = "001"
+	liveInteractionRow[3] = "Gemini Live Interaction"
+	liveInteractionRow[5] = 1048576
+	liveInteractionRow[6] = 65536
+	liveInteractionRow[7] = nil
+	liveInteractionRow[64] = []int64{26}               // live_route
+	liveInteractionRow[78] = []any{nil, nil, false, 2} // interaction_stream (kind=2, background=false)
+	livePayload, err := json.Marshal([]any{[]any{liveInteractionRow}})
+	if err != nil {
+		t.Fatalf("marshal live interaction payload: %v", err)
+	}
+	liveParsed, err := ParseModels(bytes.NewReader(livePayload))
+	if err != nil {
+		t.Fatalf("ParseModels(live interaction): %v", err)
+	}
+	if len(liveParsed) != 1 || !LiveInteractionModel(liveParsed[0]) {
+		t.Fatalf("liveParsed=%+v want 1 LiveInteractionModel", liveParsed)
+	}
+	if len(liveParsed[0].Methods) != 1 || liveParsed[0].Methods[0] != "bidiGenerateContent" {
+		t.Fatalf("liveParsed[0].Methods=%#v want []string{\"bidiGenerateContent\"}", liveParsed[0].Methods)
+	}
 }

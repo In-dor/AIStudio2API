@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
@@ -269,7 +271,7 @@ func (s *stubDriveRPCTransport) lastDriveAuth() (string, string) {
 	return s.lastToken, s.lastFolder
 }
 
-// TestRestoreAccountInvalidatesDriveCache 验证手动恢复账户为就绪时会联动清除 AccountPool.driveUnavailable 负缓存与客户端 Drive token/folder 缓存，且空服务不 panic
+// TestRestoreAccountInvalidatesDriveCache 验证手动恢复账户为就绪时会清除 DriveDenied 与客户端 Drive token/folder 缓存并重新发起 RPC，且保留其他账户与自身已有的 DriveGranted
 func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	var nilTracked *trackedService
 	nilTracked.InvalidateDriveCache("user@example.com")
@@ -278,20 +280,29 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	dir := t.TempDir()
+	userDir := t.TempDir()
+	otherDir := t.TempDir()
 	account := &aistudio.Account{
 		ID:          "user@example.com",
-		Directory:   dir,
-		StoragePath: filepath.Join(dir, "storage-state.json"),
-		RuntimePath: filepath.Join(dir, "runtime-state.json"),
+		Directory:   userDir,
+		StoragePath: filepath.Join(userDir, "storage-state.json"),
+		RuntimePath: filepath.Join(userDir, "runtime-state.json"),
 		Config:      aistudio.DefaultAccountConfig("user@example.com"),
 		State:       aistudio.AccountReady,
 		Models:      []aistudio.Model{{ID: "gemini-flash-latest", Methods: []string{"generateContent"}}},
 	}
-	pool := aistudio.NewAccountPool([]*aistudio.Account{account}, 1)
-	store := aistudio.NewAccountStore(dir)
+	other := &aistudio.Account{
+		ID:          "other@example.com",
+		Directory:   otherDir,
+		StoragePath: filepath.Join(otherDir, "storage-state.json"),
+		RuntimePath: filepath.Join(otherDir, "runtime-state.json"),
+		Config:      aistudio.DefaultAccountConfig("other@example.com"),
+		State:       aistudio.AccountReady,
+		Models:      []aistudio.Model{{ID: "gemini-flash-latest", Methods: []string{"generateContent"}}},
+	}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{account, other}, 1)
+	store := aistudio.NewAccountStore(userDir, otherDir)
 	var deny atomic.Bool
-	deny.Store(true)
 	tokenReturned := make(chan struct{})
 	var tokenOnce sync.Once
 	var authMu sync.Mutex
@@ -344,47 +355,91 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 			Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("video/mp4", []byte(payload))}},
 		}}
 	}
-	acquireLease := func() *aistudio.AccountLease {
+	acquireLeaseFor := func(accountID string) *aistudio.AccountLease {
 		t.Helper()
 		lease, err := pool.AcquireFor(ctx, aistudio.AccountSelection{
-			AccountID: account.ID,
+			AccountID: accountID,
 			ModelID:   "gemini-flash-latest",
 			Method:    "generateContent",
 		})
 		if err != nil {
-			t.Fatalf("AcquireFor failed: %v", err)
+			t.Fatalf("AcquireFor(%s) failed: %v", accountID, err)
 		}
 		return lease
 	}
+	readPersistedDrive := func(runtimePath string) aistudio.DriveAccess {
+		t.Helper()
+		raw, err := os.ReadFile(runtimePath)
+		if os.IsNotExist(err) {
+			return ""
+		}
+		if err != nil {
+			t.Fatalf("ReadFile(%s) failed: %v", runtimePath, err)
+		}
+		var persisted struct {
+			Drive aistudio.DriveAccess `json:"drive"`
+		}
+		if err := json.Unmarshal(raw, &persisted); err != nil {
+			t.Fatalf("Unmarshal(%s) failed: %v", runtimePath, err)
+		}
+		return persisted.Drive
+	}
 
-	// 1. 首次上传触发 Drive unauthorized_client，写入 AccountPool.driveUnavailable 负缓存
-	lease := acquireLease()
+	// 0. 先让另一账户 other 上传成功以持久化 DriveGranted，验证恢复 account 不会误清其他账户的 DriveGranted
+	otherLease := acquireLeaseFor(other.ID)
+	_, otherCopies, err := pooled.UploadInlineMediaToLease(ctx, otherLease, makeVideoContents("video-other"), nil, true)
+	if err != nil {
+		t.Fatalf("seed upload on other account failed: %v", err)
+	}
+	if otherCopies != nil {
+		_ = otherCopies.Cleanup()
+	}
+	if err := otherLease.Release(); err != nil {
+		t.Fatalf("otherLease.Release failed: %v", err)
+	}
+	if got := readPersistedDrive(other.RuntimePath); got != aistudio.DriveGranted {
+		t.Fatalf("other persisted drive = %q, want %q", got, aistudio.DriveGranted)
+	}
+
+	// 1. 首次上传触发 GetAppFolder 401 unauthorized_client，持久化写入 DriveDenied
+	callsBeforeFirst := transport.rpcCalls.Load()
+	deny.Store(true)
+	lease := acquireLeaseFor(account.ID)
 	var driveRequired *aistudio.InlineMediaDriveRequiredError
 	if _, _, err := pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-1"), nil, true); !errors.As(err, &driveRequired) {
 		t.Fatalf("first UploadInlineMediaToLease err = %v, want InlineMediaDriveRequiredError", err)
 	}
 	callsAfterFirst := transport.rpcCalls.Load()
-	if callsAfterFirst == 0 {
-		t.Fatal("expected at least 1 Drive RPC call on first attempt")
+	if callsAfterFirst <= callsBeforeFirst {
+		t.Fatalf("expected Drive RPC calls on first attempt, before=%d after=%d", callsBeforeFirst, callsAfterFirst)
+	}
+	if got := readPersistedDrive(account.RuntimePath); got != aistudio.DriveDenied {
+		t.Fatalf("account persisted drive after unauthorized_client = %q, want %q", got, aistudio.DriveDenied)
 	}
 
-	// 2. 恢复前第二次上传应命中 AccountPool.driveUnavailable，不再请求上游 RPC
+	// 2. 恢复前第二次上传命中持久化的 DriveDenied，不再请求上游 RPC
 	if _, _, err := pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-1"), nil, true); !errors.As(err, &driveRequired) {
 		t.Fatalf("second UploadInlineMediaToLease err = %v, want cached InlineMediaDriveRequiredError", err)
 	}
 	if got := transport.rpcCalls.Load(); got != callsAfterFirst {
-		t.Fatalf("rpc calls on cached driveUnavailable attempt = %d, want %d", got, callsAfterFirst)
+		t.Fatalf("rpc calls on cached DriveDenied attempt = %d, want %d", got, callsAfterFirst)
 	}
 	if err := lease.Release(); err != nil {
 		t.Fatalf("lease.Release failed: %v", err)
 	}
 
-	// 3. 恢复账户为就绪后清除 AccountPool.driveUnavailable，再次上传命中上游 RPC 并写入 token/folder 缓存
+	// 3. 恢复账户为就绪后清除 account 的 DriveDenied（保留 other 的 DriveGranted），再次上传重新请求 RPC 并写入 DriveGranted 与 token/folder 缓存
 	deny.Store(false)
 	if _, err := admin.SetAccountState(ctx, account.ID, string(aistudio.AccountReady)); err != nil {
 		t.Fatalf("SetAccountState(ready) #1 failed: %v", err)
 	}
-	lease = acquireLease()
+	if got := readPersistedDrive(account.RuntimePath); got != "" {
+		t.Fatalf("account persisted drive after restore #1 = %q, want empty", got)
+	}
+	if got := readPersistedDrive(other.RuntimePath); got != aistudio.DriveGranted {
+		t.Fatalf("other persisted drive after restoring account = %q, want %q", got, aistudio.DriveGranted)
+	}
+	lease = acquireLeaseFor(account.ID)
 	_, copies, err := pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-1"), nil, true)
 	if err != nil {
 		t.Fatalf("UploadInlineMediaToLease after restore #1 failed: %v", err)
@@ -398,6 +453,9 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	}
 	if tok, folder := transport.lastDriveAuth(); tok != "drive-token-1" || folder != "app-folder-1" {
 		t.Fatalf("drive auth after restore #1 = (%q, %q), want (drive-token-1, app-folder-1)", tok, folder)
+	}
+	if got := readPersistedDrive(account.RuntimePath); got != aistudio.DriveGranted {
+		t.Fatalf("account persisted drive after successful upload = %q, want %q", got, aistudio.DriveGranted)
 	}
 
 	// 4. 未再次恢复前上传新附件，命中客户端 Drive token/folder 缓存，不新增上游 RPC
@@ -415,7 +473,7 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 		t.Fatalf("lease.Release #2 failed: %v", err)
 	}
 
-	// 5. 再次恢复账户为就绪，联动清除客户端 Drive token/folder 缓存并重新拉取
+	// 5. 再次恢复账户为就绪，联动清除客户端 Drive token/folder 缓存并重新拉取，同时保留 account 与 other 的 DriveGranted
 	authMu.Lock()
 	currentToken = "drive-token-2"
 	currentFolder = "app-folder-2"
@@ -423,7 +481,13 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	if _, err := admin.SetAccountState(ctx, account.ID, string(aistudio.AccountReady)); err != nil {
 		t.Fatalf("SetAccountState(ready) #2 failed: %v", err)
 	}
-	lease = acquireLease()
+	if got := readPersistedDrive(account.RuntimePath); got != aistudio.DriveGranted {
+		t.Fatalf("account persisted drive after restore #2 = %q, want %q (must preserve DriveGranted)", got, aistudio.DriveGranted)
+	}
+	if got := readPersistedDrive(other.RuntimePath); got != aistudio.DriveGranted {
+		t.Fatalf("other persisted drive after restore #2 = %q, want %q", got, aistudio.DriveGranted)
+	}
+	lease = acquireLeaseFor(account.ID)
 	_, copies, err = pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-3"), nil, true)
 	if err != nil {
 		t.Fatalf("UploadInlineMediaToLease after restore #2 failed: %v", err)
@@ -1005,10 +1069,10 @@ func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
 		requests:         requests,
 		current:          &runtimeGeneration{service: stateSvc, config: cfg},
 	}
-	if got := manager.decorateRuntimeConfig(updated, cfg); !got.ServiceRestartRequired {
-		t.Fatalf("camoufox running service should require restart on camoufox advanced change: %+v", got)
+	if got := manager.decorateRuntimeConfig(updated, cfg); got.ServiceRestartRequired {
+		t.Fatalf("camoufox running service should apply camoufox advanced change on next request without restart: %+v", got)
 	}
-	// SpiderMonkey 后端运行时不因 Camoufox 高级设置要求重启
+	// SpiderMonkey 后端运行时同样不因 Camoufox 高级设置要求重启
 	smCfg := config.Default()
 	smUpdated := updated
 	smUpdated.WAABackend = config.WAABackendSpiderMonkey
@@ -1016,14 +1080,22 @@ func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
 		t.Fatalf("spidermonkey running service should not require restart: %+v", got)
 	}
 
-	// 核对 effectiveCamoufoxOptions 全部组合
+	// 核对 effectiveCamoufoxOptions 全部组合（有头与共用可自由组合，无显示环境回退无头）
 	headed, shared, fallback := effectiveCamoufoxOptions(config.Config{
 		WAABackend:          config.WAABackendCamoufox,
 		CamoufoxHeaded:      true,
 		CamoufoxBrowserMode: config.CamoufoxBrowserModeShared,
 	}, true)
+	if !headed || !shared || fallback {
+		t.Fatalf("headed shared with display = (%v, %v, %v), want (true, true, false)", headed, shared, fallback)
+	}
+	headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
+		WAABackend:          config.WAABackendCamoufox,
+		CamoufoxHeaded:      true,
+		CamoufoxBrowserMode: config.CamoufoxBrowserModeIsolated,
+	}, true)
 	if !headed || shared || fallback {
-		t.Fatalf("headed with display = (%v, %v, %v), want (true, false, false)", headed, shared, fallback)
+		t.Fatalf("headed isolated with display = (%v, %v, %v), want (true, false, false)", headed, shared, fallback)
 	}
 	headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
 		WAABackend:          config.WAABackendCamoufox,
@@ -1031,7 +1103,7 @@ func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
 		CamoufoxBrowserMode: config.CamoufoxBrowserModeShared,
 	}, false)
 	if headed || !shared || !fallback {
-		t.Fatalf("headed without display = (%v, %v, %v), want (false, true, true)", headed, shared, fallback)
+		t.Fatalf("headed shared without display = (%v, %v, %v), want (false, true, true)", headed, shared, fallback)
 	}
 	headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
 		WAABackend:          config.WAABackendCamoufox,
@@ -1040,6 +1112,14 @@ func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
 	}, true)
 	if headed || !shared || fallback {
 		t.Fatalf("headless shared = (%v, %v, %v), want (false, true, false)", headed, shared, fallback)
+	}
+	headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
+		WAABackend:          config.WAABackendCamoufox,
+		CamoufoxHeaded:      false,
+		CamoufoxBrowserMode: config.CamoufoxBrowserModeIsolated,
+	}, true)
+	if headed || shared || fallback {
+		t.Fatalf("headless isolated = (%v, %v, %v), want (false, false, false)", headed, shared, fallback)
 	}
 	for _, hasDisplay := range []bool{true, false} {
 		headed, shared, fallback = effectiveCamoufoxOptions(config.Config{
@@ -1052,20 +1132,32 @@ func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
 		}
 	}
 
-	// 核对 SetCamoufoxOptions 与 workerConfigFor 传递 Headless 与 SharedBrowser
+	// 核对 SetCamoufoxOptions 与 workerConfigFor 传递 Headless 与 SharedBrowser，以及热切换不匹配判定
 	acct := &aistudio.Account{ID: "a@example.com", StoragePath: filepath.Join(t.TempDir(), "state.json")}
 	wmHeaded := &accountWorkerManager{camoufox: camoufoxWorkerPath, accounts: map[string]*accountWorker{
-		acct.ID: {id: acct.ID, config: camoufoxnative.Options{Headless: true, SharedBrowser: true}},
+		acct.ID: {id: acct.ID, config: camoufoxnative.Options{ExecutablePath: camoufoxWorkerPath, Headless: true, SharedBrowser: false}},
 	}}
-	wmHeaded.SetCamoufoxOptions(true, false)
-	if wmHeaded.accounts[acct.ID].config.Headless || wmHeaded.accounts[acct.ID].config.SharedBrowser {
-		t.Fatalf("existing account config after SetCamoufoxOptions(true, false) = %+v, want Headless=false SharedBrowser=false", wmHeaded.accounts[acct.ID].config)
+	if !wmHeaded.SetCamoufoxOptions(true, true) {
+		t.Fatal("SetCamoufoxOptions(true, true) should report changed")
 	}
-	if opts := wmHeaded.workerConfigFor(acct, aistudio.AccountConfig{}); opts.Headless || opts.SharedBrowser {
-		t.Fatalf("headed worker opts = %+v, want Headless=false SharedBrowser=false", opts)
+	if wmHeaded.SetCamoufoxOptions(true, true) {
+		t.Fatal("duplicate SetCamoufoxOptions(true, true) should report unchanged")
+	}
+	if wmHeaded.accounts[acct.ID].config.Headless || !wmHeaded.accounts[acct.ID].config.SharedBrowser {
+		t.Fatalf("existing account config after SetCamoufoxOptions(true, true) = %+v, want Headless=false SharedBrowser=true", wmHeaded.accounts[acct.ID].config)
+	}
+	if opts := wmHeaded.workerConfigFor(acct, aistudio.AccountConfig{}); opts.Headless || !opts.SharedBrowser {
+		t.Fatalf("headed shared worker opts = %+v, want Headless=false SharedBrowser=true", opts)
+	}
+	// 模拟已运行无头独立 Worker，切到有头共用后应被识别为不匹配（已有租约继续沿用原 Worker，由独占空闲路径关闭）
+	wmHeaded.accounts[acct.ID].worker = &stubManagedWorker{NativeWorker: &aistudio.NativeWorker{}}
+	wmHeaded.accounts[acct.ID].workerHeadless = true
+	wmHeaded.accounts[acct.ID].workerSharedBrowser = false
+	if !wmHeaded.accounts[acct.ID].camoufoxModeMismatchLocked() {
+		t.Fatal("running headless isolated worker should mismatch headed shared target")
 	}
 	wmHeadless := &accountWorkerManager{camoufox: camoufoxWorkerPath, accounts: map[string]*accountWorker{
-		acct.ID: {id: acct.ID, config: camoufoxnative.Options{Headless: false, SharedBrowser: false}},
+		acct.ID: {id: acct.ID, config: camoufoxnative.Options{ExecutablePath: camoufoxWorkerPath, Headless: false, SharedBrowser: false}},
 	}}
 	wmHeadless.SetCamoufoxOptions(false, true)
 	if !wmHeadless.accounts[acct.ID].config.Headless || !wmHeadless.accounts[acct.ID].config.SharedBrowser {
@@ -1076,12 +1168,19 @@ func TestCamoufoxAdvancedAdminConfigAndOptions(t *testing.T) {
 	}
 }
 
-// TestRoundRobinInlineMediaStickySelection 验证轮询模式下仍保留内联附件缓存粘性，并以 15 MiB (DirectInlineMediaMaxBytes) 与视频为分界设置 PreferIdlePage
+// TestRoundRobinInlineMediaStickySelection 验证轮询模式下仍保留内联附件缓存粘性，以 15 MiB (DirectInlineMediaMaxBytes) 与视频为分界设置 PreferIdlePage，
+// 并正确设置 PreferDrive、RequireDrive（>200 MiB、copyFiles=true）与 RequireInteractionDrive
 func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	model := aistudio.Model{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}
+	interactionModel := aistudio.Model{
+		ID:           "gemini-3.0-pro",
+		Methods:      []string{"generateContent"},
+		Capabilities: map[string]bool{"interaction_model": true},
+	}
+	models := []aistudio.Model{model, interactionModel}
 	dirCached := t.TempDir()
 	dirOther := t.TempDir()
 	accCached := &aistudio.Account{
@@ -1091,7 +1190,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 		RuntimePath: filepath.Join(dirCached, "runtime-state.json"),
 		Config:      aistudio.DefaultAccountConfig("acc-cached@example.com"),
 		State:       aistudio.AccountReady,
-		Models:      []aistudio.Model{model},
+		Models:      models,
 	}
 	accOther := &aistudio.Account{
 		ID:          "acc-other@example.com",
@@ -1100,7 +1199,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 		RuntimePath: filepath.Join(dirOther, "runtime-state.json"),
 		Config:      aistudio.DefaultAccountConfig("acc-other@example.com"),
 		State:       aistudio.AccountReady,
-		Models:      []aistudio.Model{model},
+		Models:      models,
 	}
 	pool := aistudio.NewAccountPool([]*aistudio.Account{accOther, accCached}, 2)
 	pool.SetRoutingStrategy("round-robin")
@@ -1128,6 +1227,10 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 		Role:  aistudio.RoleUser,
 		Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("application/pdf", []byte("small-pdf-payload"))}},
 	}}
+	smallImg := []aistudio.Content{{
+		Role:  aistudio.RoleUser,
+		Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("image/png", []byte("small-png-payload"))}},
+	}}
 	boundaryPayload := make([]byte, aistudio.DirectInlineMediaMaxBytes)
 	boundaryPayload[0] = 0x25
 	boundaryPDF := []aistudio.Content{{
@@ -1136,9 +1239,18 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 	}}
 	largePayload := make([]byte, aistudio.DirectInlineMediaMaxBytes+1)
 	largePayload[0] = 0x89
+	largeBlob := aistudio.NewBlob("image/png", largePayload)
 	largeImg := []aistudio.Content{{
 		Role:  aistudio.RoleUser,
-		Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("image/png", largePayload)}},
+		Parts: []aistudio.Part{{InlineData: largeBlob}},
+	}}
+	overLimitParts := make([]aistudio.Part, 14) // 14 * (15 MiB + 1) = 210 MiB + 14 B > 200 MiB
+	for i := range overLimitParts {
+		overLimitParts[i] = aistudio.Part{InlineData: largeBlob}
+	}
+	overLimitImg := []aistudio.Content{{
+		Role:  aistudio.RoleUser,
+		Parts: overLimitParts,
 	}}
 	smallVideo := []aistudio.Content{{
 		Role:  aistudio.RoleUser,
@@ -1179,10 +1291,13 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 	}
 
 	cases := []struct {
-		name               string
-		contents           []aistudio.Content
-		wantPreferIdlePage bool
-		wantPreferDrive    bool
+		name                        string
+		contents                    []aistudio.Content
+		wantPreferIdlePage          bool
+		wantPreferDrive             bool
+		wantRequireDrive            bool
+		wantRequireInteractionDrive bool
+		wantDriveRequired           bool
 	}{
 		{
 			name:               "small non-video (<=15MiB) keeps elastic stickiness in round-robin",
@@ -1197,7 +1312,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			wantPreferDrive:    false,
 		},
 		{
-			name:               "large non-video (>15MiB) enforces strong stickiness and PreferDrive",
+			name:               "large non-video (>15MiB, <=200MiB) enforces strong stickiness and PreferDrive",
 			contents:           largeImg,
 			wantPreferIdlePage: false,
 			wantPreferDrive:    true,
@@ -1208,6 +1323,14 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			wantPreferIdlePage: false,
 			wantPreferDrive:    true,
 		},
+		{
+			name:               "over 200MiB non-video requires Drive and returns driveRequired error",
+			contents:           overLimitImg,
+			wantPreferIdlePage: false,
+			wantPreferDrive:    true,
+			wantRequireDrive:   true,
+			wantDriveRequired:  true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1215,26 +1338,371 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			_, totalBytes := inlineMediaInput(tc.contents)
 			video := hasInlineVideo(tc.contents)
 			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
-			prefersDrive := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, video, totalBytes)
+			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, false, video, totalBytes)
 			if !reflect.DeepEqual(sel.PreferredAccountIDs, []string{accCached.ID}) {
 				t.Fatalf("PreferredAccountIDs = %v, want [%s]", sel.PreferredAccountIDs, accCached.ID)
 			}
 			if sel.PreferIdlePage != tc.wantPreferIdlePage {
 				t.Fatalf("PreferIdlePage = %v, want %v", sel.PreferIdlePage, tc.wantPreferIdlePage)
 			}
-			if prefersDrive != tc.wantPreferDrive || sel.PreferDrive != tc.wantPreferDrive {
-				t.Fatalf("prefersDrive=%v sel.PreferDrive=%v, want %v", prefersDrive, sel.PreferDrive, tc.wantPreferDrive)
+			if sel.PreferDrive != tc.wantPreferDrive {
+				t.Fatalf("PreferDrive = %v, want %v", sel.PreferDrive, tc.wantPreferDrive)
+			}
+			if sel.RequireDrive != tc.wantRequireDrive || sel.RequireInteractionDrive != tc.wantRequireInteractionDrive {
+				t.Fatalf("RequireDrive=%v RequireInteractionDrive=%v, want (%v, %v)", sel.RequireDrive, sel.RequireInteractionDrive, tc.wantRequireDrive, tc.wantRequireInteractionDrive)
+			}
+			if (driveRequired != nil) != tc.wantDriveRequired {
+				t.Fatalf("driveRequired = %v, want non-nil=%v", driveRequired, tc.wantDriveRequired)
+			}
+			if driveRequired != nil && driveRequired.InlineUnsupported {
+				t.Fatalf("non-interaction >200MiB driveRequired.InlineUnsupported = true, want false")
 			}
 		})
 	}
 
-	// Build 通道不启用 Drive 内联附件粘性与 PreferDrive
+	// copyFiles=true 时强制设置 RequireDrive，即使非 unbound 或小附件
+	_, smallPDFBytes := inlineMediaInput(smallPDF)
+	copySel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
+	if got := service.applyInlineMediaSelection(ctx, &copySel, smallPDF, model.ID, false, false, true, false, smallPDFBytes); got != nil {
+		t.Fatalf("copyFiles=true with unbound=false returned driveRequired = %v, want nil", got)
+	}
+	if !copySel.RequireDrive || copySel.RequireInteractionDrive || copySel.PreferDrive {
+		t.Fatalf("copyFiles=true selection = %+v, want RequireDrive=true RequireInteractionDrive=false PreferDrive=false", copySel)
+	}
+
+	// Interaction 模型携带非图片小附件时设置 RequireInteractionDrive 且返回 InlineUnsupported 错误，不误设 RequireDrive
+	interPDFSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
+	interDriveErr := service.applyInlineMediaSelection(ctx, &interPDFSel, smallPDF, interactionModel.ID, false, true, false, false, smallPDFBytes)
+	if interDriveErr == nil || !interDriveErr.InlineUnsupported {
+		t.Fatalf("interaction model smallPDF driveRequired = %+v, want non-nil with InlineUnsupported=true", interDriveErr)
+	}
+	if interPDFSel.RequireDrive || !interPDFSel.RequireInteractionDrive || !interPDFSel.PreferIdlePage {
+		t.Fatalf("interaction model smallPDF selection = %+v, want RequireDrive=false RequireInteractionDrive=true PreferIdlePage=true", interPDFSel)
+	}
+	if !reflect.DeepEqual(interPDFSel.PreferredAccountIDs, []string{accCached.ID}) {
+		t.Fatalf("interaction model smallPDF PreferredAccountIDs = %v, want [%s]", interPDFSel.PreferredAccountIDs, accCached.ID)
+	}
+
+	// Interaction 模型仅携带内联图片时不要求 Drive
+	_, smallImgBytes := inlineMediaInput(smallImg)
+	interImgSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
+	if got := service.applyInlineMediaSelection(ctx, &interImgSel, smallImg, interactionModel.ID, false, true, false, false, smallImgBytes); got != nil {
+		t.Fatalf("interaction model smallImg driveRequired = %v, want nil", got)
+	}
+	if interImgSel.RequireDrive || interImgSel.RequireInteractionDrive || interImgSel.PreferDrive {
+		t.Fatalf("interaction model smallImg selection = %+v, want no Drive requirement", interImgSel)
+	}
+
+	// Build 通道不启用 Drive 内联附件粘性与 Drive 约束
 	buildSel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent", Channel: aistudio.ChannelBuild}
 	_, largeBytes := inlineMediaInput(largeImg)
-	if service.applyInlineMediaSelection(ctx, &buildSel, largeImg, model.ID, false, true, false, largeBytes) {
-		t.Fatal("ChannelBuild should not set prefersDrive")
+	if got := service.applyInlineMediaSelection(ctx, &buildSel, largeImg, model.ID, false, true, false, false, largeBytes); got != nil {
+		t.Fatalf("ChannelBuild returned driveRequired = %v, want nil", got)
 	}
-	if len(buildSel.PreferredAccountIDs) != 0 || buildSel.PreferDrive {
-		t.Fatalf("ChannelBuild selection = %+v, want empty PreferredAccountIDs and PreferDrive=false", buildSel)
+	if len(buildSel.PreferredAccountIDs) != 0 || buildSel.PreferDrive || buildSel.RequireDrive || buildSel.RequireInteractionDrive {
+		t.Fatalf("ChannelBuild selection = %+v, want empty PreferredAccountIDs and no Drive flags", buildSel)
+	}
+}
+
+// TestAdminConfigV041HotKeysAndIgnoreThoughtSignatureCombined 验证 v0.4.1 新增的 5 个热配置键（FILE_SHARING / FILE_SHARING_UPLOADS / FILE_SHARING_VIDEOS / OUTPUT_CONTINUATION_STEP / MAX_HIGH_DEMAND_SWITCHES）
+// 与 IGNORE_THOUGHT_SIGNATURE 组合保存无需重启且热更新立即生效
+func TestAdminConfigV041HotKeysAndIgnoreThoughtSignatureCombined(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	cfg := config.Default()
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	acc := &aistudio.Account{
+		ID:     "acc-v041@example.com",
+		Config: aistudio.DefaultAccountConfig("acc-v041@example.com"),
+		State:  aistudio.AccountReady,
+		Models: []aistudio.Model{{
+			ID:               "gemini-2.5-pro",
+			Methods:          []string{"generateContent"},
+			InputTokenLimit:  131072,
+			OutputTokenLimit: 65536,
+			Capabilities:     map[string]bool{"output_continuation": true},
+		}},
+	}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{acc}, 1)
+	client := aistudio.NewClient(aistudio.ClientOptions{})
+	pooled := aistudio.NewPooledService(pool, client)
+	requests := newRequestRegistry()
+	defer requests.close()
+	service := newTrackedService(ctx, pooled, pool, requests, nil, time.Minute)
+	service.pooled = pooled
+	service.ApplyHotConfig(cfg)
+	admin := newRuntimeAdmin(ctx, pool, nil, service, requests, nil, nil, cfg)
+	admin.configPath = path
+	manager := &runtimeManager{
+		activeManagement: cfg,
+		requests:         requests,
+		current:          &runtimeGeneration{service: &stubStateService{state: "RUNNING"}, config: cfg},
+	}
+
+	value, err := admin.RuntimeConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.FileSharing || !value.FileSharingUploads || !value.FileSharingVideos ||
+		value.OutputContinuationStep != 32768 || value.MaxHighDemandSwitches != config.MaxHighDemandSwitchesShared ||
+		!value.IgnoreThoughtSignature || !value.StripThoughtSignatures {
+		t.Fatalf("unexpected v0.4.1 defaults: %+v", value)
+	}
+	if rounds := pool.OutputContinuationRounds("gemini-2.5-pro", nil, service.continuationStep.Load()); rounds != 4 {
+		t.Fatalf("default OutputContinuationRounds = %d, want 4", rounds)
+	}
+
+	// 同时保存 5 个新热配置键与 IGNORE_THOUGHT_SIGNATURE=false
+	value.FileSharing = true
+	value.FileSharingUploads = false
+	value.FileSharingVideos = false
+	value.OutputContinuationStep = 65536
+	value.MaxHighDemandSwitches = "2"
+	value.IgnoreThoughtSignature = false
+
+	updated, err := admin.UpdateRuntimeConfig(ctx, value)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig failed: %v", err)
+	}
+	decorated := manager.decorateRuntimeConfig(updated, cfg)
+	if decorated.ServiceRestartRequired || decorated.ManagementRestartRequired {
+		t.Fatalf("saving v0.4.1 hot keys + IgnoreThoughtSignature should not require restart: %+v", decorated)
+	}
+	if !updated.FileSharing || updated.FileSharingUploads || updated.FileSharingVideos ||
+		updated.OutputContinuationStep != 65536 || updated.MaxHighDemandSwitches != "2" ||
+		updated.IgnoreThoughtSignature || updated.StripThoughtSignatures {
+		t.Fatalf("unexpected updated DTO: %+v", updated)
+	}
+
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if !saved.FileSharing || saved.FileSharingUploads || saved.FileSharingVideos ||
+		saved.OutputContinuationStep != 65536 || saved.MaxHighDemandSwitches != "2" ||
+		saved.IgnoreThoughtSignature || saved.StripThoughtSignatures {
+		t.Fatalf("unexpected saved config: %+v", saved)
+	}
+
+	service.ApplyHotConfig(saved)
+	if pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = true, want false")
+	}
+	if got := service.continuationStep.Load(); got != 65536 {
+		t.Fatalf("continuationStep = %d, want 65536", got)
+	}
+	if rounds := pool.OutputContinuationRounds("gemini-2.5-pro", nil, service.continuationStep.Load()); rounds != 2 {
+		t.Fatalf("hot-reloaded OutputContinuationRounds = %d, want 2", rounds)
+	}
+	if settings := requestSettingsOf(saved); !settings.fileSharing {
+		t.Fatal("requestSettingsOf(saved).fileSharing = false, want true")
+	}
+	var failures, quotaFailures, hdFailures int
+	hdErr := &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusServiceUnavailable, Code: 14, Message: "high demand"}
+	if !service.countSwitchFailure(&failures, &quotaFailures, &hdFailures, hdErr) || hdFailures != 1 || failures != 0 {
+		t.Fatalf("1st 503 switch: hd=%d failures=%d, want 1, 0", hdFailures, failures)
+	}
+	if !service.countSwitchFailure(&failures, &quotaFailures, &hdFailures, hdErr) || hdFailures != 2 || failures != 0 {
+		t.Fatalf("2nd 503 switch: hd=%d failures=%d, want 2, 0", hdFailures, failures)
+	}
+	if service.countSwitchFailure(&failures, &quotaFailures, &hdFailures, hdErr) || hdFailures != 3 || failures != 0 {
+		t.Fatalf("3rd 503 switch should exceed limit=2: hd=%d failures=%d", hdFailures, failures)
+	}
+
+	// 回切 MAX_HIGH_DEMAND_SWITCHES=shared 并经 StripThoughtSignatures=true 同步回 true
+	back := updated
+	back.MaxHighDemandSwitches = config.MaxHighDemandSwitchesShared
+	back.StripThoughtSignatures = true
+	updated2, err := admin.UpdateRuntimeConfig(ctx, back)
+	if err != nil {
+		t.Fatalf("UpdateRuntimeConfig(restore) failed: %v", err)
+	}
+	if !updated2.IgnoreThoughtSignature || !updated2.StripThoughtSignatures || updated2.MaxHighDemandSwitches != config.MaxHighDemandSwitchesShared {
+		t.Fatalf("unexpected restored DTO: %+v", updated2)
+	}
+	saved2, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load(2) failed: %v", err)
+	}
+	service.ApplyHotConfig(saved2)
+	if !pooled.IgnoreThoughtSignatureEnabled() {
+		t.Fatal("pooled IgnoreThoughtSignatureEnabled() = false, want true")
+	}
+	if got := service.highDemandSwitchLimit.Load(); got != 0 {
+		t.Fatalf("highDemandSwitchLimit after restoring shared = %d, want 0", got)
+	}
+
+	// 非法 OUTPUT_CONTINUATION_STEP 与 MAX_HIGH_DEMAND_SWITCHES 必须被拒绝
+	for _, mutate := range []struct {
+		name string
+		fn   func(*api.RuntimeConfig)
+	}{
+		{"step=0", func(c *api.RuntimeConfig) { c.OutputContinuationStep = 0 }},
+		{"step>max", func(c *api.RuntimeConfig) { c.OutputContinuationStep = config.MaxOutputContinuationStep + 1 }},
+		{"high_demand=-1", func(c *api.RuntimeConfig) { c.MaxHighDemandSwitches = "-1" }},
+	} {
+		bad := updated2
+		mutate.fn(&bad)
+		_, err := admin.UpdateRuntimeConfig(ctx, bad)
+		var status interface{ HTTPStatus() int }
+		if !errors.As(err, &status) || status.HTTPStatus() != http.StatusBadRequest {
+			t.Fatalf("%s error = %v, want 400", mutate.name, err)
+		}
+	}
+}
+
+// stubManagedWorker 是用于生命周期单测的带桩关闭计数 Worker，状态始终为就绪
+type stubManagedWorker struct {
+	*aistudio.NativeWorker
+	closeCalls atomic.Int32
+}
+
+func (worker *stubManagedWorker) Retire() {}
+
+func (worker *stubManagedWorker) State() aistudio.WorkerState {
+	return aistudio.WorkerState{Phase: aistudio.WorkerReady}
+}
+
+func (worker *stubManagedWorker) Close() error {
+	worker.closeCalls.Add(1)
+	return nil
+}
+
+// TestCamoufoxHotConfigDoesNotInterruptInFlightLease 验证同账户存在两条在途普通租约时保存有头/共用设置，
+// 第二条已持租约请求不会提前关闭第一条在途流所用的旧 Worker；新到达的第三条租约等待全部在途租约释放并关闭旧 Worker 后才继续
+func TestCamoufoxHotConfigDoesNotInterruptInFlightLease(t *testing.T) {
+	dir := t.TempDir()
+	acctDir := filepath.Join(dir, "a@example.com")
+	if err := os.MkdirAll(acctDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(acctDir, "storage-state.json")
+	if err := os.WriteFile(statePath, []byte(`{"cookies":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acct := &aistudio.Account{
+		ID:          "a@example.com",
+		Directory:   acctDir,
+		StoragePath: statePath,
+		RuntimePath: filepath.Join(acctDir, "runtime-state.json"),
+		State:       aistudio.AccountReady,
+		Config:      aistudio.AccountConfig{Label: "a@example.com", Enabled: true},
+	}
+	pool := aistudio.NewAccountPool([]*aistudio.Account{acct}, 2)
+	manager := newAccountWorkerManager(pool, []*aistudio.Account{acct}, newRequestRegistry(), camoufoxWorkerPath, "", 5*time.Second, 1, 1, 1)
+	defer func() { _ = manager.Close() }()
+
+	aw := manager.accounts[acct.ID]
+	oldWorker := &stubManagedWorker{NativeWorker: &aistudio.NativeWorker{}}
+	aw.mu.Lock()
+	aw.worker = oldWorker
+	aw.workerHeadless = true
+	aw.workerSharedBrowser = false
+	aw.warm.Store(true)
+	aw.mu.Unlock()
+
+	// 请求 A 正在流式输出，请求 B 已拿到同账户第二条普通租约（PER_ACCOUNT_CONCURRENCY=2）
+	leaseA, ok, err := pool.TryAcquireFor(context.Background(), aistudio.AccountSelection{AccountID: acct.ID})
+	if err != nil || !ok {
+		t.Fatalf("acquire leaseA: ok=%v err=%v", ok, err)
+	}
+	defer func() {
+		if leaseA != nil {
+			_ = leaseA.Release()
+		}
+	}()
+	leaseB, ok, err := pool.TryAcquireFor(context.Background(), aistudio.AccountSelection{AccountID: acct.ID})
+	if err != nil || !ok {
+		t.Fatalf("acquire leaseB: ok=%v err=%v", ok, err)
+	}
+	defer func() {
+		if leaseB != nil {
+			_ = leaseB.Release()
+		}
+	}()
+
+	// 保存设置：无头独立 -> 有头共用
+	if !manager.SetCamoufoxOptions(true, true) {
+		t.Fatal("SetCamoufoxOptions(true, true) should report changed")
+	}
+
+	// 请求 B 在持有普通租约期间进入准备路径，拿回请求 A 正在使用的旧 Worker 且不关闭它
+	preparer, err := manager.startReservedWorker(aistudio.ContextWithAccountLease(context.Background(), leaseB), acct.ID)
+	if err != nil || preparer == nil || preparer.worker != oldWorker {
+		t.Fatalf("请求 B 准备 Worker：err=%v preparer=%+v，期望拿回旧 Worker", err, preparer)
+	}
+
+	aw.mu.Lock()
+	stillOld := aw.worker == oldWorker
+	aw.mu.Unlock()
+	if !stillOld || oldWorker.closeCalls.Load() != 0 {
+		t.Fatalf("请求 B 持普通租约准备期间提前关闭了请求 A 正在使用的旧 Worker: stillOld=%v closeCalls=%d", stillOld, oldWorker.closeCalls.Load())
+	}
+	if gen := aw.generation.Load(); gen != 0 {
+		t.Fatalf("请求 A 结束前旧 Worker 世代发生变更: %d", gen)
+	}
+
+	// 新到达的请求 C 必须等待全部在途租约释放且旧 Worker 切换关闭后才拿到租约
+	leaseCCh := make(chan *aistudio.AccountLease, 1)
+	leaseCErrCh := make(chan error, 1)
+	ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelC()
+	go func() {
+		l, e := pool.AcquireFor(ctxC, aistudio.AccountSelection{AccountID: acct.ID})
+		if e != nil {
+			leaseCErrCh <- e
+			return
+		}
+		leaseCCh <- l
+	}()
+
+	// 释放 B 后请求 A 仍在途，旧 Worker 仍不得关闭，且请求 C 不得抢先拿到租约
+	_ = leaseB.Release()
+	leaseB = nil
+	select {
+	case l := <-leaseCCh:
+		_ = l.Release()
+		t.Fatal("请求 A 仍在途时请求 C 提前拿到了租约，绕过了切换等待")
+	case err := <-leaseCErrCh:
+		t.Fatalf("请求 C 意外失败: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	aw.mu.Lock()
+	stillOldAfterB := aw.worker == oldWorker
+	aw.mu.Unlock()
+	if !stillOldAfterB || oldWorker.closeCalls.Load() != 0 {
+		t.Fatalf("仅释放请求 B、请求 A 仍在途时旧 Worker 已被提前关闭: stillOld=%v closeCalls=%d", stillOldAfterB, oldWorker.closeCalls.Load())
+	}
+
+	// 释放最后一条在途租约 A 后，独占切换路径应关闭旧 Worker，随后请求 C 立即拿到租约并见到新配置
+	_ = leaseA.Release()
+	leaseA = nil
+
+	var leaseC *aistudio.AccountLease
+	select {
+	case leaseC = <-leaseCCh:
+	case err := <-leaseCErrCh:
+		t.Fatalf("请求 C 等待切换后获取租约失败: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("释放全部在途租约后，请求 C 超时未解除阻塞")
+	}
+	defer func() { _ = leaseC.Release() }()
+
+	aw.mu.Lock()
+	workerAfterSwitch := aw.worker
+	cfgAfterSwitch := aw.config
+	aw.mu.Unlock()
+	if workerAfterSwitch != nil || oldWorker.closeCalls.Load() != 1 {
+		t.Fatalf("全部在途租约结束后旧 Worker 未被独占路径关闭: worker=%v closeCalls=%d", workerAfterSwitch, oldWorker.closeCalls.Load())
+	}
+	if gen := aw.generation.Load(); gen != 1 {
+		t.Fatalf("独占路径关闭旧 Worker 后世代应递增为 1，实际 %d", gen)
+	}
+	if cfgAfterSwitch.Headless || !cfgAfterSwitch.SharedBrowser {
+		t.Fatalf("切换后目标配置错误: %+v, want Headless=false SharedBrowser=true", cfgAfterSwitch)
 	}
 }

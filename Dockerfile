@@ -22,7 +22,7 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 COPY --from=web /src/internal/webui/dist internal/webui/dist
-ARG VERSION=v0.4.0
+ARG VERSION=v0.4.1
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/root/.cache/zig \
     target=$([ "$TARGETARCH" = arm64 ] && echo aarch64 || echo x86_64) \
     && link="" \
@@ -34,7 +34,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates tzdata \
+    ca-certificates tzdata tini \
     libgtk-3-0 libasound2 libnss3 libdbus-glib-1-2 libxtst6 libxrandr2 libgbm1 libxkbcommon0 \
     libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 libx11-xcb1 \
     xvfb \
@@ -43,6 +43,7 @@ WORKDIR /data
 ENV LISTEN_ADDR=0.0.0.0:2048
 ENV PREVIEW_LISTEN_ADDR=0.0.0.0:2050
 EXPOSE 2048 2050
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["aistudio2api", "-open-ui=false"]
 
 FROM alpine:3.21 AS runtime-slim
@@ -62,11 +63,11 @@ ARG TARGETARCH
 COPY release/linux-$TARGETARCH/aistudio2api /usr/local/bin/aistudio2api
 
 FROM runtime-slim AS slim
-ARG VERSION=v0.4.0
+ARG VERSION=v0.4.1
 LABEL org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/aistudio2api /usr/local/bin/aistudio2api
 
 FROM runtime
-ARG VERSION=v0.4.0
+ARG VERSION=v0.4.1
 LABEL org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/aistudio2api /usr/local/bin/aistudio2api
