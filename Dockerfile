@@ -36,7 +36,7 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
 COPY --from=web-assets / internal/webui/dist
-ARG VERSION=v0.4.1
+ARG VERSION=v0.4.2
 ARG GO_BUILD_P=2
 ARG CGO_CFLAGS="-O2"
 ARG CGO_CXXFLAGS="-O2"
@@ -107,11 +107,11 @@ ARG TARGETARCH
 COPY release/linux-$TARGETARCH/aistudio2api /usr/local/bin/aistudio2api
 
 FROM runtime-slim AS slim
-ARG VERSION=v0.4.1
+ARG VERSION=v0.4.2
 LABEL org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/aistudio2api /usr/local/bin/aistudio2api
 
 FROM runtime
-ARG VERSION=v0.4.1
+ARG VERSION=v0.4.2
 LABEL org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/aistudio2api /usr/local/bin/aistudio2api

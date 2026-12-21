@@ -117,14 +117,10 @@ type openAITool struct {
 var assistantImagePattern = regexp.MustCompile(`!\[[^\]]*\]\((data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/_=\r\n-]+)\)`)
 
 func openAIModelObject(model aistudio.Model) map[string]any {
-	methods := model.Methods
-	if methods == nil {
-		methods = []string{}
-	}
 	item := map[string]any{
 		"id": model.ID, "object": "model", "created": 0, "owned_by": "google",
 		"name": model.Name, "description": model.Description,
-		"supported_generation_methods": methods,
+		"supported_generation_methods": model.Methods,
 		"input_token_limit":            model.InputTokenLimit, "output_token_limit": model.OutputTokenLimit,
 	}
 	if len(model.Capabilities) > 0 {
@@ -318,7 +314,7 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response := buildChatCompletion(requestID, created, request.Model, results, request.Tools, media)
+	response := buildChatCompletion(requestID, created, responseModel(r.Context(), request.Model, firstProviderModel(results)), results, request.Tools, media)
 	for index, value := range audio {
 		if value == nil {
 			continue
@@ -1269,6 +1265,15 @@ func normalizeStopSequences(values []string) []string {
 	return normalized
 }
 
+func firstProviderModel(results []generationResult) string {
+	for _, result := range results {
+		if result.providerModel != "" {
+			return result.providerModel
+		}
+	}
+	return ""
+}
+
 func buildChatCompletion(id string, created int64, model string, results []generationResult, tools []openAITool, media mediaOutput) map[string]any {
 	choices := make([]any, 0, len(results))
 	response := map[string]any{
@@ -1333,7 +1338,25 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	w = stream
-	writer := newChatStreamWriter(w, id, created, request.Model, request.StreamOptions.IncludeUsage)
+	provider := choices.firstModel
+	if provider == "" && len(choices.streams) > 0 && choices.streams[0].hasFirst {
+		provider = choices.streams[0].first.ProviderModel
+	}
+	if provider == "" && AccessLogModelGroup(r.Context()) != "" && len(choices.streams) > 0 {
+		waited, waitErr := waitFirstModelEvent(r.Context(), choices.streams[0])
+		if waitErr != nil {
+			choices.fail(waitErr)
+			choices.settle(r.Context())
+			if shouldWriteRequestError(r, waitErr) {
+				writeOpenAISSEError(w, waitErr)
+			}
+			return
+		}
+		choices.streams[0] = waited
+		provider = waited.first.ProviderModel
+	}
+	streamModel := responseModel(r.Context(), request.Model, provider)
+	writer := newChatStreamWriter(w, id, created, streamModel, request.StreamOptions.IncludeUsage)
 	for index := range choices.streams {
 		if err := writer.write(index, map[string]any{"role": "assistant", "content": ""}, nil); err != nil {
 			return
@@ -1384,7 +1407,7 @@ func (s *server) streamChatCompletion(w http.ResponseWriter, r *http.Request, re
 			"id":      id,
 			"object":  "chat.completion.chunk",
 			"created": created,
-			"model":   request.Model,
+			"model":   streamModel,
 			"choices": []any{},
 			"usage":   openAIUsage(usage),
 		}

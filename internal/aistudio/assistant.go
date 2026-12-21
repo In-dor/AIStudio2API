@@ -147,7 +147,7 @@ func assistantModelEntry(base modelEntry) modelEntry {
 	model := cloneModel(base.model)
 	model.ID = base.model.ID + assistantModelSuffix
 	model.Name = base.model.Name + " (Build)"
-	model.Methods = []string{}
+	model.Methods = nil
 	for _, method := range base.model.Methods {
 		if method == "generateContent" || method == "countTokens" {
 			model.Methods = append(model.Methods, method)

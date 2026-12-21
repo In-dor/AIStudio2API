@@ -822,11 +822,7 @@ type DriveSharer interface {
 }
 
 func (c *Client) shareDriveFile(ctx context.Context, accountID string, token string, fileID string) error {
-	sharer, ok := c.transport.(DriveSharer)
-	if !ok {
-		return fmt.Errorf("transport does not support Drive sharing")
-	}
-	return sharer.ShareDrive(ctx, accountID, token, fileID)
+	return c.transport.(DriveSharer).ShareDrive(ctx, accountID, token, fileID)
 }
 
 // UploadFile 获取账户并发槽位（按 perAccountConcurrency 分配）完成 Drive 上传并持久化资源绑定
@@ -1837,9 +1833,6 @@ func (p *AccountPool) markDriveFull(account *Account) {
 
 // clearDriveUnavailableByID 清除账户的 Drive 空间已满标记，并在运行态记录为 DriveDenied 时重置为空串（保留 DriveGranted）
 func (p *AccountPool) clearDriveUnavailableByID(accountID string) {
-	if p == nil {
-		return
-	}
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
 		return
@@ -1847,7 +1840,7 @@ func (p *AccountPool) clearDriveUnavailableByID(accountID string) {
 	p.mu.Lock()
 	_, hadFull := p.driveFull[accountID]
 	delete(p.driveFull, accountID)
-	if hadFull && p.changed != nil {
+	if hadFull {
 		p.notifyLocked()
 	}
 	account := p.byID[accountID]
@@ -2388,7 +2381,7 @@ func canAsyncInlineDriveUpload(pending []inlineMediaUploadJob, pendingBytes int6
 		return false
 	}
 	for _, job := range pending {
-		if job.blob != nil && strings.HasPrefix(strings.ToLower(job.blob.MIME), "video/") {
+		if strings.HasPrefix(strings.ToLower(job.blob.MIME), "video/") {
 			return false
 		}
 	}
@@ -2431,14 +2424,7 @@ func (s *PooledService) uploadAndBindInlineMedia(
 		file  FileRef
 		err   error
 	}
-	drive, ok := s.client.transport.(DriveTransport)
-	if !ok {
-		err := fmt.Errorf("transport does not support Drive")
-		if summary != nil {
-			summary.add(err, opCtx.Err() != nil)
-		}
-		return nil, nil, 0, err
-	}
+	drive := s.client.transport.(DriveTransport)
 	uploadCtx, cancelUploads := context.WithCancel(opCtx)
 	resultChannel := make(chan uploadResult, len(pending))
 	sem := make(chan struct{}, min(len(pending), inlineMediaUploadConcurrency))
@@ -3048,24 +3034,18 @@ func (s *PooledService) UploadInlineMediaToLease(
 			}
 		}
 	}
-	if uploader != nil && len(stagedRefs) > 0 {
-		reader, _ := s.client.transport.(DriveFileReader)
-		uploader.uploaded(targetCtx, stagedRefs, pageDrive{
-			count: countTokens,
-			read: func(ctx context.Context, fileID string) {
-				if reader != nil {
+	if uploader != nil && len(staged) > 0 {
+		if reader, ok := s.client.transport.(DriveFileReader); ok {
+			uploader.uploaded(targetCtx, stagedRefs, pageDrive{
+				count: countTokens,
+				read: func(ctx context.Context, fileID string) {
 					reader.ReadDriveFile(ctx, targetID, finalToken, fileID)
-				}
-			},
-		})
+				},
+			})
+		}
 	} else if deferredPage && (len(staged) > 0 || folderFromCache) {
-		reader, _ := s.client.transport.(DriveFileReader)
+		reader, hasReader := s.client.transport.(DriveFileReader)
 		worker.deferOnPage(targetCtx, target, func(pageCtx context.Context, page workerRuntime) {
-			readDrive := func(ctx context.Context, fileID string) {
-				if reader != nil {
-					reader.ReadDriveFile(ctx, targetID, finalToken, fileID)
-				}
-			}
 			if rt, ok := page.(*goWAARuntime); ok {
 				if len(staged) > 0 {
 					rt.beforeUploadNonBlocking(pageCtx, rerun)
@@ -3075,20 +3055,24 @@ func (s *PooledService) UploadInlineMediaToLease(
 						s.client.storeAppFolderFor(targetID, targetAccount, targetAuthGen, fresh)
 					})
 				}
-				if len(stagedRefs) > 0 {
+				if len(stagedRefs) > 0 && hasReader {
 					rt.uploaded(pageCtx, stagedRefs, pageDrive{
 						count: countTokens,
-						read:  readDrive,
+						read: func(ctx context.Context, fileID string) {
+							reader.ReadDriveFile(ctx, targetID, finalToken, fileID)
+						},
 					})
 				}
 			} else if up, ok := page.(pageUploader); ok {
 				if len(staged) > 0 {
 					up.beforeUpload(pageCtx, rerun)
 				}
-				if len(stagedRefs) > 0 {
+				if len(stagedRefs) > 0 && hasReader {
 					up.uploaded(pageCtx, stagedRefs, pageDrive{
 						count: countTokens,
-						read:  readDrive,
+						read: func(ctx context.Context, fileID string) {
+							reader.ReadDriveFile(ctx, targetID, finalToken, fileID)
+						},
 					})
 				}
 			}

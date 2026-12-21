@@ -13,7 +13,6 @@ export const messages: Record<TranslationKey, string> = {
   'settings.keepPassword': '비워 두면 현재 비밀번호가 유지됩니다',
   'settings.adminPasswordRequired': '처음 켤 때는 비밀번호를 설정해야 합니다',
   'settings.buildNative': '스트리밍이 아닌 요청에 Build 우선 사용',
-  'settings.ignoreThoughtSignature': '과거 사고 서명 무시',
   'settings.nonstreamKeepalive': '비스트리밍 요청 연결 유지',
   'settings.fakeStream': '가짜 스트리밍',
   'settings.youtubeLinks': 'YouTube 링크 인식',
@@ -614,6 +613,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': '계정당 동시 요청 수',
   'settings.routingStrategy': '계정 선택 방식',
   'settings.routingRoundRobin': '라운드 로빈',
+  'settings.routingRoundRobinSticky': '라운드 로빈(첨부 파일 고정)',
   'settings.accountOrder': '계정 순서',
   'settings.accountOrderHelp':
     '같은 계정 우선일 때 이 순서대로 사용하며, 한도에 도달했거나 쿨다운 중이거나 사용할 수 없으면 다음 계정으로 전환합니다',
@@ -621,7 +621,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderDown': '{account} 아래로 이동',
   'settings.routingFillFirst': '같은 계정 우선',
   'settings.routingHelp':
-    '라운드 로빈은 계정을 차례로 쓰고, 같은 계정 우선은 한도에 닿거나 쓸 수 없을 때까지 한 계정을 씁니다',
+    '라운드 로빈은 계정을 차례로 쓰고, 라운드 로빈(첨부 파일 고정)은 첨부 파일 캐시가 있는 계정을 우선하면서 차례로 씁니다. 같은 계정 우선은 한도에 닿거나 쓸 수 없을 때까지 한 계정을 씁니다',
   'settings.waaBackend': 'WAA 백엔드',
   'settings.waaBackendCamoufox': 'Camoufox',
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
@@ -830,6 +830,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.branchOf': '{title} 분기',
   'pg.camera': '카메라',
   'pg.cameraDenied': '카메라에 접근할 수 없습니다',
+  'pg.attachmentMissing': '첨부 파일을 찾을 수 없습니다. 다시 업로드해 주세요.',
   'pg.capture': '촬영',
   'pg.categoryAgents': '에이전트',
   'pg.categoryAll': '전체',
@@ -2299,8 +2300,6 @@ export const messages: Record<TranslationKey, string> = {
   'settings.authPathHelp': '계정 파일, 디렉터리 또는 쉼표로 구분한 여러 경로입니다.',
   'settings.buildNativeHelp':
     '비스트리밍 요청은 Build를 우선하고, 사용할 수 없으면 Playground 사용',
-  'settings.ignoreThoughtSignatureHelp':
-    '멀티턴 대화에서 클라이언트가 전달한 과거 사고 서명을 자동으로 제거하여 Google 400 서명 검증 오류를 방지합니다.',
   'settings.nonstreamKeepaliveHelp':
     '결과를 기다리는 동안 10초마다 줄바꿈을 보내 리버스 프록시가 연결을 유지하게 함',
   'settings.fakeStreamHelp':
@@ -2516,7 +2515,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.help':
     '여기에는 서비스 자체 기록이 표시됩니다. 오늘 요청은 태평양 시간 자정(할당일)부터 집계합니다. 쿨다운과 소진은 업스트림이 반환한 한도 오류에서 오며, 복구 시간이 되면 계정이 자동으로 다시 선택 대상이 됩니다. 일일 한도는 태평양 시간 자정에, 요금제 한도는 업스트림이 명시한 시간에 복구됩니다. 모든 계정이 제한되어도 요청은 제한된 계정으로 차례로 전송되며, 짧은 요청은 완료될 수 있습니다.',
   'quota.quotaDay': '할당일 {start}부터, 일일 한도 {reset} 복구({relative})',
-  'quota.accounts': '계정 {total}개, 요청을 받을 수 있는 계정 {usable}개',
   'quota.legend': '범례',
   'quota.view': '보기 방식',
   'quota.byModel': '모델별',
@@ -2532,8 +2530,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.statusUnavailable': '사용 불가',
   'quota.barHelp':
     '사용 가능 {available} · 쿨다운 중 {cooling} · 소진 {exhausted} · 사용 불가 {unavailable}',
-  'quota.recoversAt': '{time} 복구',
-  'quota.accountToday': '오늘 요청 {count}회',
   'quota.othersAvailable': '나머지 계정 {count}개 사용 가능',
   'quota.othersUnavailable': '계정 {count}개 사용 불가({states})',
   'quota.othersModels': '나머지 모델 {count}개 사용 가능',
@@ -2542,7 +2538,7 @@ export const messages: Record<TranslationKey, string> = {
   'quota.idle': '오늘은 아직 요청이 없고, 쿨다운 중이거나 소진된 계정도 없습니다',
   'quota.noAccounts':
     '아직 계정이 없습니다. 계정을 추가하면 모델마다 오늘 사용할 수 있는 계정 수가 여기에 표시됩니다',
-  'quota.pairsFailed': '오늘 사용량을 불러오지 못했습니다: {detail}',
+  'quota.runwayApprox': '약 {duration}',
   'quota.showQuotaDay': '이 페이지의 기간을 할당일로 전환',
   'app.panelCrashed':
     '페이지에서 오류가 발생했습니다. 페이지를 전환하거나 브라우저를 새로고침한 뒤 다시 시도하세요',
@@ -2839,4 +2835,54 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.live': 'Live 실시간 대화 WebSocket 열기',
   'access.ep.liveStandard': '공식 SDK가 연결하는 Gemini API 표준 Live WebSocket 열기',
   'access.ep.robotics': 'Gemini Robotics WebSocket 스트림 열기',
+  'settings.modelGroups': '모델 그룹',
+  'settings.addModelGroup': '모델 그룹 추가',
+  'quota.todayUsed': '오늘 사용',
+  'quota.estRemaining': '예상 잔여',
+  'channel.search': '검색',
+  'quota.reqCount': '{count}회',
+  'settings.camoufoxMismatch': '내장 버전(Firefox {major})과 달라 권장하지 않습니다',
+  'settings.camoufoxUnavailableCount': '기능 {count}개를 사용할 수 없음',
+  'settings.camoufoxImpactShared': '공유 브라우저 방식을 사용할 수 없습니다',
+  'settings.camoufoxImpactIdle': '유휴 시 CPU 절약이 적용되지 않습니다',
+  'settings.camoufoxImpactAntidetect': '탐지 방지 수정 {count}개가 빠져 있습니다',
+  'settings.camoufoxNotRecommended': '권장하지 않음',
+  'settings.camoufoxSharedUnavailable':
+    '선택한 Camoufox 버전은 공유 브라우저를 지원하지 않습니다. 내장 버전으로 되돌리거나 계정마다 브라우저 하나를 사용하세요',
+  'settings.modelGroupsHelp':
+    '그룹 이름을 모델 이름으로 바로 호출할 수 있습니다. 예: 멤버가 gemini-3.8-flash, gemini-4-hydrogen인 그룹 daily-pool은 model=daily-pool로 요청합니다. 멤버는 순서대로 사용하며, 현재 계정에서 앞의 모델을 모두 쓴 뒤에 다음 모델을 쓰고 모두 소진되면 계정을 바꿉니다. 응답에는 실제 사용한 모델을 기록하며 저장 후 새 요청에 적용됩니다',
+  'settings.camoufoxSource': 'Camoufox 버전',
+  'settings.camoufoxSourceHelp':
+    '기본으로 내장 버전을 사용합니다. 공식 사이트에 맞춰져 있고 이 릴리스로 검증되었습니다. 이 컴퓨터에 있는 버전, 직접 지정한 경로, 다운로드한 다른 버전으로 바꿀 수 있지만 내장 버전이 아닌 버전은 권장하지 않습니다. “내장”을 선택하면 되돌립니다. 생성 서비스를 중지했다가 다시 시작하면 적용됩니다',
+  'settings.camoufoxSourceBuiltin': '내장',
+  'settings.camoufoxSourceLocal': '이 컴퓨터',
+  'settings.camoufoxSourcePath': '경로 지정',
+  'settings.camoufoxSourceDownload': '다운로드',
+  'settings.camoufoxUsingBuiltin': '내장 버전 {version} 사용 중',
+  'settings.camoufoxUsingPath': '{path} 사용 중',
+  'settings.camoufoxUsingVersion': '다운로드한 {version} 사용 중',
+  'settings.camoufoxLocalEmpty': '이 컴퓨터에서 Camoufox를 찾지 못했습니다',
+  'settings.camoufoxLoadFailed': '불러오지 못했습니다: {detail}',
+  'settings.camoufoxPathPlaceholder': 'Camoufox 실행 파일 또는 해당 폴더',
+  'settings.camoufoxVersionPick': '버전 선택',
+  'settings.camoufoxVersionManual': '버전 태그(예: 159.0-beta.44-stealth.2)',
+  'settings.camoufoxTagBuiltin': '내장',
+  'settings.camoufoxTagInstalled': '다운로드됨',
+  'settings.camoufoxTagOtherMajor': 'Firefox {major}',
+  'quota.dailyCap': '계정당 일일 한도',
+  'quota.pairsFailed': '오늘 사용량을 불러오지 못했습니다',
+  'quota.quotasFailed': '일일 한도와 예상 잔여를 불러오지 못했습니다',
+  'quota.capUp': '최근 평소보다 {pct} 상향',
+  'quota.capDrop': '최근 평소보다 {pct} 하향',
+  'settings.groupNamePlaceholder': '그룹 이름 (클라이언트가 모델 이름으로 호출)',
+  'settings.addGroupModel': '모델 추가',
+  'quota.usableAccounts': '계정 {total}개 중 {usable}개가 요청을 받을 수 있음',
+  'quota.todayUsedHelp': '할당일 시작 이후 성공한 요청 수와 입력 토큰',
+  'quota.estRemainingHelp':
+    '각 계정의 일일 한도에서 오늘 사용량을 빼서 추정한, 풀 전체가 오늘 더 성공할 수 있는 요청 수입니다. 둘째 줄은 최근 1시간 속도로 얼마나 더 쓸 수 있는지입니다. 펼친 행은 계정별 값입니다.',
+  'quota.dailyCapHelp':
+    '계정 하나가 하루에 성공할 수 있는 요청 수와 입력 토큰으로, 계정이 한도에 도달한 날의 사용량으로 추정합니다. 태그는 평소 대비 최근 변화입니다.',
+  'settings.moveEarlier': '앞으로 이동',
+  'settings.moveLater': '뒤로 이동',
+  'settings.removeModelGroup': '모델 그룹 삭제',
 }

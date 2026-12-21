@@ -409,7 +409,7 @@ func decodeModelRow(raw json.RawMessage, rowIndex int, intern *catalogInterner) 
 	for i := range methods {
 		methods[i] = intern.str(methods[i])
 	}
-	methods = nonNilStrings(unionOrdered(nil, methods))
+	methods = unionOrdered(nil, methods)
 	capabilityCodes, err := intSliceField(row, 64, path, raw)
 	if err != nil {
 		return modelEntry{}, err
@@ -1213,17 +1213,10 @@ func appendOption(options map[string][]string, key string, values []string) {
 	}
 }
 
-func nonNilStrings(values []string) []string {
-	if len(values) == 0 {
-		return []string{}
-	}
-	return append([]string(nil), values...)
-}
-
 // cloneModel 返回与 model 不共享方法、能力与选项切片和映射的副本
 func cloneModel(model Model) Model {
 	result := model
-	result.Methods = nonNilStrings(model.Methods)
+	result.Methods = append([]string{}, model.Methods...)
 	result.AccessModes = append([]int64(nil), model.AccessModes...)
 	result.ThinkingLevels = append([]string(nil), model.ThinkingLevels...)
 	result.ToolCompatibility = append([][2]string(nil), model.ToolCompatibility...)

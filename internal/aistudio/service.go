@@ -293,7 +293,11 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 				callMu.Unlock()
 				return
 			}
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			callModel := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+			if chosen := lease.ModelID(); chosen != "" {
+				callModel = chosen
+			}
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()))
 			callMu.Unlock()
 		}
 		if counted {
@@ -311,7 +315,11 @@ func (t *WorkerProtectedTransport) doPreparedDigest(
 		}
 		callMu.Lock()
 		if err == nil && counted && settle == nil {
-			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			callModel := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+			if chosen := lease.ModelID(); chosen != "" {
+				callModel = chosen
+			}
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, callModel, string(lease.Channel()))
 		}
 		sendDone = true
 		callSettle := settle
@@ -416,6 +424,11 @@ func (t *WorkerProtectedTransport) prepareProtectedRequest(
 	return lease, worker, rpc, prepared, nil
 }
 
+// DoProtectedTerms 写入 AcceptTerms fresh proof 后经 Worker 页面发送请求，binding 为条款同意原文，页面输入框为空
+func (t *WorkerProtectedTransport) DoProtectedTerms(ctx context.Context, binding string, rpc RPCRequest) (*RPCResponse, error) {
+	return t.doPrepared(ctx, binding, "", "", AccountSelection{AccountID: rpc.AccountID}, rpc)
+}
+
 // DoProtectedTitle 写入 GenerateTitle fresh proof 后经 Worker 页面发送请求，binding 为提示词与回答以空格连接，页面输入框为空
 func (t *WorkerProtectedTransport) DoProtectedTitle(ctx context.Context, request TitleRequest, rpc RPCRequest) (*RPCResponse, error) {
 	return t.doPrepared(ctx, request.Prompt+" "+request.Answer, "", "", AccountSelection{ModelID: request.Model}, rpc)
@@ -505,19 +518,12 @@ func (s *PooledService) Models(ctx context.Context) ([]Model, error) {
 
 // InvalidateDriveCache 清除指定账户缓存的 Drive token、应用文件夹与不可用负缓存
 func (s *PooledService) InvalidateDriveCache(accountID string) {
-	if s == nil {
-		return
-	}
 	id := strings.TrimSpace(accountID)
 	if id == "" {
 		return
 	}
-	if s.client != nil {
-		s.client.InvalidateDriveCache(id)
-	}
-	if s.pool != nil {
-		s.pool.clearDriveUnavailableByID(id)
-	}
+	s.client.InvalidateDriveCache(id)
+	s.pool.clearDriveUnavailableByID(id)
 }
 
 // RefreshAccountModels 占用指定账户的一个普通槽位刷新其权益与模型目录，不受账户启用、调度状态与冷却限制；reload 为 true 时重新载入账户页面
@@ -905,7 +911,9 @@ func (s *PooledService) markRetryableFailure(ctx context.Context, lease *Account
 	if !ok {
 		cooldown = QuotaCooldown{Until: now.Add(30 * time.Second), Reason: err.Error()}
 	}
-	if cooldown.Global {
+	if cooldown.SearchOnly {
+		modelAccessScope = SearchCooldownScope
+	} else if cooldown.Global {
 		modelAccessScope = ""
 	}
 	_, _, markErr := s.pool.MarkQuotaCooldownIfGeneration(accountID, modelAccessScope, lease.ModelAccessGeneration(), now, cooldown)
@@ -982,27 +990,6 @@ func (s *PooledService) catalogFailure(ctx context.Context, lease *AccountLease,
 	return err
 }
 
-// SetIgnoreThoughtSignature 并发安全地更新是否忽略历史思考签名
-func (s *PooledService) SetIgnoreThoughtSignature(enabled bool) {
-	for {
-		current := s.options.Load()
-		var opts RequestOptions
-		if current != nil {
-			opts = *current
-		}
-		opts.StripThoughtSignatures = enabled
-		next := opts
-		if s.options.CompareAndSwap(current, &next) {
-			return
-		}
-	}
-}
-
-// IgnoreThoughtSignatureEnabled 并发安全地返回当前是否忽略历史思考签名
-func (s *PooledService) IgnoreThoughtSignatureEnabled() bool {
-	return s.requestOptions().StripThoughtSignatures
-}
-
 // CountTokens 占用支持目标模型的账户并发槽位按客户端对话计数
 // 仅含系统指令时改以 user 轮计数，再扣除角色 token 还原为系统指令明细
 func (s *PooledService) CountTokens(ctx context.Context, request TokenCountRequest) (TokenCount, error) {
@@ -1017,7 +1004,7 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 		request.Contents = attachYouTubeLinks(request.Contents)
 	}
 	if opts.StripThoughtSignatures {
-		request.Contents = sanitizeThoughtSignatures(request.Contents)
+		request.Contents = stripThoughtSignatures(request.Contents)
 	}
 	var droppedMedia *assistantMediaCountMap
 	request.Contents, droppedMedia = dropUnsupportedAssistantMedia(request.Contents, true)
@@ -1110,9 +1097,6 @@ func (s *PooledService) ValidateGenerateRequest(request GenerateRequest) error {
 		return fmt.Errorf("%w: GenerateContent model 不能为空", ErrInvalidArgument)
 	}
 	opts := s.requestOptions()
-	if opts.StripThoughtSignatures {
-		request.Contents = sanitizeThoughtSignatures(request.Contents)
-	}
 	request.System, request.Contents = normalizeTurns(request.System, request.Contents, shouldRewriteAssistantTail(modelID, opts.ContinuationRewrite), opts.ContinuationPrompt)
 	if len(request.Contents) == 0 {
 		return fmt.Errorf("%w: 请求没有系统提示或对话内容", ErrInvalidArgument)
@@ -1132,12 +1116,12 @@ func (s *PooledService) generateTurns(request GenerateRequest) ([]string, []Cont
 // generateTurnsWith 按指定选项快照改写系统指令与对话轮
 func (s *PooledService) generateTurnsWith(request GenerateRequest, opts RequestOptions) ([]string, []Content) {
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
-	if opts.StripThoughtSignatures {
-		request.Contents = sanitizeThoughtSignatures(request.Contents)
-	}
 	system, contents := normalizeTurns(request.System, request.Contents, shouldRewriteAssistantTail(modelID, opts.ContinuationRewrite), opts.ContinuationPrompt)
 	if opts.YouTubeLinks {
 		contents = attachYouTubeLinks(contents)
+	}
+	if opts.StripThoughtSignatures {
+		contents = stripThoughtSignatures(contents)
 	}
 	return system, contents
 }
@@ -1284,7 +1268,9 @@ func forwardEventsWithLease(
 				}
 			} else if cooldown, ok := QuotaCooldownForError(event.Err, time.Now()); ok {
 				scope := lease.CooldownScope(modelID)
-				if cooldown.Global {
+				if cooldown.SearchOnly {
+					scope = SearchCooldownScope
+				} else if cooldown.Global {
 					scope = ""
 				}
 				if _, _, err := pool.MarkQuotaCooldownIfGeneration(accountID, scope, accessGeneration, time.Now(), cooldown); err != nil {
@@ -1361,7 +1347,7 @@ func mergeModels(lists ...[]Model) []Model {
 	result := make([]Model, 0, len(merged))
 	for _, id := range upstreamModelOrder(lists...) {
 		model := merged[id]
-		model.Methods = nonNilStrings(unionOrdered(nil, model.Methods))
+		model.Methods = unionOrdered(nil, model.Methods)
 		result = append(result, model)
 	}
 	return result

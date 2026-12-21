@@ -10,7 +10,6 @@ import sillyTavernIcon from '@lobehub/icons-static-svg/icons/sillytavern-color.s
 import openWebuiIcon from '@lobehub/icons-static-svg/icons/openwebui.svg?raw'
 import lobeHubIcon from '@lobehub/icons-static-svg/icons/lobehub-color.svg?raw'
 import newApiIcon from '@lobehub/icons-static-svg/icons/newapi-color.svg?raw'
-import { modelMethods } from '@/apiModels'
 import type { TranslationKey } from '@/i18n'
 import type { Model } from '@/types'
 import ompIcon from './icons/omp.svg?raw'
@@ -212,7 +211,7 @@ function limits(model: Model | undefined): { context: number; output: number } {
 function gatewayModels(catalog: Model[]): string[] {
   return catalog
     .filter((model) =>
-      modelMethods(model).some((method) =>
+      model.methods.some((method) =>
         ['generateContent', 'embedContent', 'predict'].includes(method),
       ),
     )

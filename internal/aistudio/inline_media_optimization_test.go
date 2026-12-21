@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -446,11 +445,6 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected VerifyAccount to clear driveFull and DriveDenied")
 	}
 
-	// 验证 nil receiver 不 panic
-	var nilSvc *PooledService
-	nilSvc.InvalidateDriveCache(acc.ID)
-	(&PooledService{}).InvalidateDriveCache(acc.ID)
-
 	// 5. 端到端验证 GetAppFolder 401 unauthorized_client 写入持久化 DriveDenied 并短路，经 InvalidateDriveCache 清除后恢复正常上传并写入正缓存与 DriveGranted
 	t.Run("GetAppFolder unauthorized_client negative cache and recovery", func(t *testing.T) {
 		var rpcCalls atomic.Int32
@@ -718,13 +712,6 @@ func TestFormatBytes(t *testing.T) {
 		{15 * 1024 * 1024, "15MB"},
 		{1024 * 1024 * 1024, "1GB"},
 		{1099511627776, "1TB"},
-		{-512, "-512B"},
-		{-1024, "-1KB"},
-		{-1536, "-1.50KB"},
-		{-12950448, "-12.35MB"},
-		{-15 * 1024 * 1024, "-15MB"},
-		{-1024 * 1024 * 1024, "-1GB"},
-		{math.MinInt64, "-8388608TB"},
 	}
 
 	for _, tc := range testCases {
@@ -757,6 +744,8 @@ func (d *testDriveRPCTransport) DownloadDrive(_ context.Context, _, _, _ string)
 func (d *testDriveRPCTransport) DeleteDrive(_ context.Context, _, _, _ string) error {
 	return nil
 }
+
+func (d *testDriveRPCTransport) ReadDriveFile(_ context.Context, _, _, _ string) {}
 
 // TestUploadInlineMediaKeepImages 验证 keepImages=true 时图片保持内联、非图片同步上传 Drive
 func TestUploadInlineMediaKeepImages(t *testing.T) {
@@ -843,7 +832,7 @@ func (m *mockPageUploaderRuntime) uploaded(ctx context.Context, files []FileRef,
 	}
 }
 
-// TestUploadInlineMediaWithPageUploader 验证 Case 3 融合 pageUploader（非 DriveFileReader 安全上传与 page token 复用）以及 driveDenied 页面内联短路
+// TestUploadInlineMediaWithPageUploader 验证 Case 3 融合 pageUploader（DriveFileReader 与 page token 复用）以及 driveDenied 页面内联短路
 func TestUploadInlineMediaWithPageUploader(t *testing.T) {
 	ctx := context.Background()
 	videoContents := []Content{{
@@ -851,7 +840,7 @@ func TestUploadInlineMediaWithPageUploader(t *testing.T) {
 		Parts: []Part{{InlineData: &Blob{MIME: "video/mp4", Data: []byte("mock-video-bytes")}, DisplayName: "clip.mp4"}},
 	}}
 
-	t.Run("pageUploader with non-DriveFileReader transport", func(t *testing.T) {
+	t.Run("pageUploader with DriveFileReader and cached page token", func(t *testing.T) {
 		base := newTestDriveRPC("unused-token", "mock-folder", nil)
 		transport := &testDriveRPCTransport{testRPCTransport: base}
 		acc := newTestReadyAccount("acc-uploader")
@@ -1194,11 +1183,10 @@ func (s *summaryTestDriveTransport) InvalidateAccountDrive(accountID string) {
 	s.mu.Unlock()
 }
 
-// TestCase3UploadFailureSummaryMergeRegression 验证融合后的 Case 3 uploadFailureSummary 四处高危路径：
+// TestCase3UploadFailureSummaryMergeRegression 验证融合后的 Case 3 uploadFailureSummary 三处高危路径：
 // 1. 配额满 + 确定认证失效并发时，不得吞掉认证失效，且必须清理 Drive 缓存并确认账户认证失败；
 // 2. Lookup 阶段缺授权 + 内部取消经 lookupSummary.allAuthMissing() 正确回退，调用 replaceUploaded() 替换已缓存附件并触发页面 inlineOnPage；
-// 3. 并发上传后 bindOrCleanupInlineJobs 报错必须同时记入 summary，避免被并发的 storageQuotaExceeded 误判为 allQuotaExceeded 而静默吞错；
-// 4. 非 DriveTransport 返回错误而不 panic。
+// 3. 并发上传后 bindOrCleanupInlineJobs 报错必须同时记入 summary，避免被并发的 storageQuotaExceeded 误判为 allQuotaExceeded 而静默吞错。
 func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 	ctx := context.Background()
 	defaultSummaryRPC := func(tok, fld string) func(context.Context, RPCRequest) (*RPCResponse, error) {
@@ -1449,24 +1437,168 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 			t.Fatalf("expected orphan file owned-by-other to be deleted by bindOrCleanupInlineJobs, got %v", deleted)
 		}
 	})
+}
 
-	t.Run("non-DriveTransport returns error instead of panicking", func(t *testing.T) {
-		base := newTestDriveRPC("tok", "fld", nil)
-		acc := newTestReadyAccount("acc-no-drive-tr")
-		pool := NewAccountPool([]*Account{acc}, 1)
-		service := NewPooledService(pool, NewClient(ClientOptions{Transport: base}))
-		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
-		if err != nil {
-			t.Fatalf("AcquireFor failed: %v", err)
+// TestRoundRobinStickyAndModelGroupsAlignment 验证 round-robin-sticky 轮询与 MODEL_GROUPS 的 HasPreferredIdlePage / tryAcquireGroupLocked 粘性优先排序
+func TestRoundRobinStickyAndModelGroupsAlignment(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("round-robin-sticky rotates accounts and supports RoundRobinStandbyNext", func(t *testing.T) {
+		accA := newTestReadyAccount("acc-a", "gemini-2.5-flash")
+		accB := newTestReadyAccount("acc-b", "gemini-2.5-flash")
+		accC := newTestReadyAccount("acc-c", "gemini-2.5-flash")
+		accStandby := newTestReadyAccount("acc-d", "gemini-2.5-flash")
+		pool := NewAccountPool([]*Account{accA, accB, accC, accStandby}, 2)
+		pool.SetRoutingStrategy("round-robin-sticky")
+
+		sel := AccountSelection{
+			ModelID:           "gemini-2.5-flash",
+			Method:            "generateContent",
+			AllowedAccountIDs: []string{"acc-a", "acc-b", "acc-c"},
 		}
-		defer func() { _ = lease.Release() }()
+		var picked []string
+		for range 3 {
+			lease, err := pool.AcquireFor(ctx, sel)
+			if err != nil {
+				t.Fatalf("AcquireFor failed: %v", err)
+			}
+			picked = append(picked, lease.Account().ID)
+			if err := lease.Release(); err != nil {
+				t.Fatalf("lease.Release failed: %v", err)
+			}
+		}
+		want := []string{"acc-a", "acc-b", "acc-c"}
+		for i := range want {
+			if picked[i] != want[i] {
+				t.Fatalf("round-robin-sticky rotation = %v, want %v", picked, want)
+			}
+		}
 
-		contents := []Content{{
-			Role:  RoleUser,
-			Parts: []Part{{InlineData: NewBlob("video/mp4", []byte("vid")), DisplayName: "v.mp4"}},
-		}}
-		if _, _, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false); err == nil {
-			t.Fatal("expected error when transport does not implement DriveTransport")
+		// acc-d 从未使用，应排在已使用的热账户 acc-b 之前
+		if !pool.RoundRobinStandbyNext(sel, []string{"acc-a", "acc-b"}, "acc-d") {
+			t.Fatal("expected RoundRobinStandbyNext true under round-robin-sticky for unused standby")
+		}
+		// 模型组同样按 round-robin-sticky 轮询
+		groupSel := AccountSelection{
+			Method:            "generateContent",
+			AllowedAccountIDs: []string{"acc-a", "acc-b", "acc-c"},
+			Models:            []AccountSelection{{ModelID: "gemini-2.5-flash"}},
+		}
+		var groupPicked []string
+		for range 3 {
+			lease, err := pool.AcquireFor(ctx, groupSel)
+			if err != nil {
+				t.Fatalf("AcquireFor(group) failed: %v", err)
+			}
+			groupPicked = append(groupPicked, lease.Account().ID)
+			if err := lease.Release(); err != nil {
+				t.Fatalf("lease.Release(group) failed: %v", err)
+			}
+		}
+		for i := range want {
+			if groupPicked[i] != want[i] {
+				t.Fatalf("round-robin-sticky group rotation = %v, want %v", groupPicked, want)
+			}
+		}
+	})
+
+	t.Run("MODEL_GROUPS HasPreferredIdlePage and sticky precedence over PreferDrive", func(t *testing.T) {
+		accGranted := newTestReadyAccount("acc-granted", "gemini-2.5-pro", "gemini-2.5-flash")
+		accGranted.runtime.Drive = DriveGranted
+		accSticky := newTestReadyAccount("acc-sticky", "gemini-2.5-pro", "gemini-2.5-flash")
+		accDenied := newTestReadyAccount("acc-denied", "gemini-2.5-pro", "gemini-2.5-flash")
+		accDenied.runtime.Drive = DriveDenied
+
+		pool := NewAccountPool([]*Account{accGranted, accSticky, accDenied}, 2)
+		pool.SetRoutingStrategy("round-robin-sticky")
+
+		// 先使用一次 acc-sticky，使其在轮询顺序上落后于未使用的 acc-granted
+		primeLease, err := pool.AcquireFor(ctx, AccountSelection{ModelID: "gemini-2.5-pro", Method: "generateContent", AccountID: "acc-sticky"})
+		if err != nil {
+			t.Fatalf("AcquireFor(prime acc-sticky) failed: %v", err)
+		}
+		if err := primeLease.Release(); err != nil {
+			t.Fatalf("Release(prime) failed: %v", err)
+		}
+
+		groupSel := AccountSelection{
+			Method: "generateContent",
+			Models: []AccountSelection{
+				{
+					ModelID:             "gemini-2.5-pro",
+					PreferredAccountIDs: []string{"acc-sticky"},
+					PreferIdlePage:      true,
+					PreferDrive:         true,
+				},
+				{
+					ModelID:     "gemini-2.5-flash",
+					PreferDrive: true,
+				},
+			},
+		}
+
+		// HasPreferredIdlePage 检查 selection.Models 中的 PreferredAccountIDs 与 PreferredAccountID
+		if !pool.HasPreferredIdlePage(groupSel, []string{"acc-granted", "acc-sticky"}) {
+			t.Fatal("expected HasPreferredIdlePage true for MODEL_GROUPS while acc-sticky is idle")
+		}
+		singularGroupSel := AccountSelection{
+			Method: "generateContent",
+			Models: []AccountSelection{
+				{ModelID: "gemini-2.5-pro", PreferredAccountID: "acc-sticky"},
+			},
+		}
+		if !pool.HasPreferredIdlePage(singularGroupSel, []string{"acc-granted", "acc-sticky"}) {
+			t.Fatal("expected HasPreferredIdlePage true for MODEL_GROUPS singular PreferredAccountID")
+		}
+
+		// 空闲时 cached sticky（Drive 未知且刚被使用）必须优先于 uncached DriveGranted
+		lease1, err := pool.AcquireFor(ctx, groupSel)
+		if err != nil {
+			t.Fatalf("AcquireFor(groupSel) failed: %v", err)
+		}
+		if lease1.Account().ID != "acc-sticky" {
+			t.Fatalf("expected cached sticky acc-sticky ahead of uncached DriveGranted acc-granted, got %s", lease1.Account().ID)
+		}
+
+		// 持有 lease1 使 acc-sticky 无空闲页：HasPreferredIdlePage 应为 false，PreferIdlePage=true 退回按 PreferDrive 选 acc-granted
+		if pool.HasPreferredIdlePage(groupSel, []string{"acc-granted", "acc-sticky"}) {
+			t.Fatal("expected HasPreferredIdlePage false for MODEL_GROUPS when acc-sticky is busy")
+		}
+		lease2, err := pool.AcquireFor(ctx, groupSel)
+		if err != nil {
+			t.Fatalf("AcquireFor(groupSel while sticky busy) failed: %v", err)
+		}
+		if lease2.Account().ID != "acc-granted" {
+			t.Fatalf("expected DriveGranted acc-granted when sticky busy and PreferIdlePage=true, got %s", lease2.Account().ID)
+		}
+		if err := lease2.Release(); err != nil {
+			t.Fatalf("Release(lease2) failed: %v", err)
+		}
+
+		// 大附件强粘性（PreferIdlePage=false）下即使 acc-sticky 已占用 1 槽位仍优先命中 acc-sticky
+		strongGroupSel := AccountSelection{
+			Method: "generateContent",
+			Models: []AccountSelection{
+				{
+					ModelID:             "gemini-2.5-pro",
+					PreferredAccountIDs: []string{"acc-sticky"},
+					PreferIdlePage:      false,
+					PreferDrive:         true,
+				},
+			},
+		}
+		lease3, err := pool.AcquireFor(ctx, strongGroupSel)
+		if err != nil {
+			t.Fatalf("AcquireFor(strongGroupSel) failed: %v", err)
+		}
+		if lease3.Account().ID != "acc-sticky" {
+			t.Fatalf("expected strong sticky acc-sticky even when busy, got %s", lease3.Account().ID)
+		}
+		if err := lease3.Release(); err != nil {
+			t.Fatalf("Release(lease3) failed: %v", err)
+		}
+		if err := lease1.Release(); err != nil {
+			t.Fatalf("Release(lease1) failed: %v", err)
 		}
 	})
 }

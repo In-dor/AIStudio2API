@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { modelMethods } from '@/apiModels'
 import { useConsole } from '@/console'
 import { useI18n, type TranslationKey } from '@/i18n'
 import { useMediaQuery } from '../media-query'
@@ -141,7 +140,7 @@ watch(toggle, (element, previous) => {
   if (previous) toggleResize.unobserve(previous)
   if (element) toggleResize.observe(element)
 })
-const realtime = computed(() => modelMethods(currentModel.value).includes('bidiGenerateMusic'))
+const realtime = computed(() => currentModel.value?.methods.includes('bidiGenerateMusic') ?? false)
 const realtimeMusic = useRealtimeMusic()
 const canRun = computed(() => currentModel.value !== undefined && state.prompt.trim() !== '')
 const fileName = computed(() => {

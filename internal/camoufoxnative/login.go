@@ -647,7 +647,7 @@ func errorText(err error) string {
 }
 
 // acquireLoginCacheLock 尝试锁定账户缓存目录，后台关闭中的 Worker 占用时最多等待 10 秒；不可用时回退为空目录以保证交互浏览器可打开
-func acquireLoginCacheLock(ctx context.Context, cacheDirectory string, storageStatePath string) (string, *flock.Flock) {
+func acquireLoginCacheLock(ctx context.Context, cacheDirectory string) (string, *flock.Flock) {
 	cacheDirectory = strings.TrimSpace(cacheDirectory)
 	if cacheDirectory == "" {
 		return "", nil
@@ -662,7 +662,6 @@ func acquireLoginCacheLock(ctx context.Context, cacheDirectory string, storageSt
 	}
 	if locked {
 		cleanStaleProfileStaging(cacheDirectory)
-		removeLegacyCloakProfile(storageStatePath)
 		return cacheDirectory, lock
 	}
 	if _, retiring := retiringCaches.Load(cacheDirectory); retiring {
@@ -671,7 +670,6 @@ func acquireLoginCacheLock(ctx context.Context, cacheDirectory string, storageSt
 		cancel()
 		if waitErr == nil && ok {
 			cleanStaleProfileStaging(cacheDirectory)
-			removeLegacyCloakProfile(storageStatePath)
 			return cacheDirectory, lock
 		}
 	}
@@ -691,7 +689,7 @@ func startLoginSession(ctx context.Context, options LoginOptions, state storageS
 	if err != nil {
 		return nil, err
 	}
-	cacheDir, cacheLock := acquireLoginCacheLock(ctx, options.CacheDirectory, options.StorageStatePath)
+	cacheDir, cacheLock := acquireLoginCacheLock(ctx, options.CacheDirectory)
 	launchOptions := Options{
 		ExecutablePath:   options.ExecutablePath,
 		StorageStatePath: options.StorageStatePath,
@@ -937,8 +935,7 @@ func (session *loginSession) closeSession(graceful bool) error {
 	if session.client != nil && session.connection != nil {
 		if graceful {
 			graceCtx, cancelGrace := context.WithTimeout(context.Background(), gracefulBrowserExitTimeout)
-			_, _ = session.client.command(graceCtx, "browser.close", map[string]any{})
-			if session.process != nil {
+			if _, err := session.client.command(graceCtx, "browser.close", map[string]any{}); err == nil && session.process != nil {
 				select {
 				case <-session.process.done:
 					exitedCleanly = true

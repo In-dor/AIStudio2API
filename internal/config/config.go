@@ -64,6 +64,7 @@ var configFields = []configField{
 		get: func(c Config) string { return strings.Join(c.UpstreamChannels, ",") },
 	},
 	textField("MODEL_MAPPING", func(c *Config) *string { return &c.ModelMapping }, strings.TrimSpace),
+	textField("MODEL_GROUPS", func(c *Config) *string { return &c.ModelGroups }, strings.TrimSpace),
 	textField("MODEL_CHANNELS", func(c *Config) *string { return &c.ModelChannels }, strings.TrimSpace),
 	textField("MODEL_ACCOUNTS", func(c *Config) *string { return &c.ModelAccounts }, strings.TrimSpace),
 	textField("HIDE_MODELS", func(c *Config) *string { return &c.HideModels }, strings.TrimSpace),
@@ -72,6 +73,8 @@ var configFields = []configField{
 	textField("WAA_BACKEND", func(c *Config) *string { return &c.WAABackend }, lowerTrim),
 	boolField("CAMOUFOX_HEADED", func(c *Config) *bool { return &c.CamoufoxHeaded }),
 	textField("CAMOUFOX_BROWSER_MODE", func(c *Config) *string { return &c.CamoufoxBrowserMode }, lowerTrim),
+	textField("CAMOUFOX_PATH", func(c *Config) *string { return &c.CamoufoxPath }, strings.TrimSpace),
+	textField("CAMOUFOX_VERSION", func(c *Config) *string { return &c.CamoufoxVersion }, strings.TrimSpace),
 	textField("MEDIA_OUTPUT", func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
 	textField("MEDIA_BASE_URL", func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
 	boolField("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
@@ -83,7 +86,6 @@ var configFields = []configField{
 	textField("ADMIN_USERNAME", func(c *Config) *string { return &c.AdminUsername }, strings.TrimSpace),
 	textField("ADMIN_PASSWORD", func(c *Config) *string { return &c.AdminPassword }, nil),
 	boolField("BUILD_NATIVE_NONSTREAM", func(c *Config) *bool { return &c.BuildNativeNonstream }),
-	thoughtSignatureField("IGNORE_THOUGHT_SIGNATURE"),
 	boolField("BUILD_CHAT_MODELS", func(c *Config) *bool { return &c.BuildChatModels }),
 	textField("BUILD_CHAT_PROTOCOL", func(c *Config) *string { return &c.BuildChatProtocol }, lowerTrim),
 	boolField("NONSTREAM_KEEPALIVE", func(c *Config) *bool { return &c.NonstreamKeepalive }),
@@ -92,7 +94,7 @@ var configFields = []configField{
 	boolField("FILE_SHARING", func(c *Config) *bool { return &c.FileSharing }),
 	boolField("FILE_SHARING_UPLOADS", func(c *Config) *bool { return &c.FileSharingUploads }),
 	boolField("FILE_SHARING_VIDEOS", func(c *Config) *bool { return &c.FileSharingVideos }),
-	thoughtSignatureField("STRIP_THOUGHT_SIGNATURES"),
+	boolField("STRIP_THOUGHT_SIGNATURES", func(c *Config) *bool { return &c.StripThoughtSignatures }),
 	boolField("SEARCH_MODEL_ALIASES", func(c *Config) *bool { return &c.SearchModelAliases }),
 	boolField("DISCOVER_HIDDEN_MODELS", func(c *Config) *bool { return &c.DiscoverHiddenModels }),
 	boolField("GOOGLE_SEARCH", func(c *Config) *bool { return &c.GoogleSearch }),
@@ -197,7 +199,6 @@ type Config struct {
 	AdminUsername          string
 	AdminPassword          string
 	BuildNativeNonstream   bool
-	IgnoreThoughtSignature bool
 	NonstreamKeepalive     bool
 	FakeStream             bool
 	YouTubeLinks           bool
@@ -241,11 +242,14 @@ type Config struct {
 	FileSharingVideos   bool
 	UpstreamChannels    []string
 	ModelMapping        string
+	ModelGroups         string
 	ModelChannels       string
 	ModelAccounts       string
 	WAABackend          string
 	CamoufoxHeaded      bool
 	CamoufoxBrowserMode string
+	CamoufoxPath        string
+	CamoufoxVersion     string
 	MediaOutput         string
 	MediaBaseURL        string
 	// Invalid 是加载时取值无效、改用默认值的配置项
@@ -283,8 +287,6 @@ func Default() Config {
 		LogFile:                true,
 		LogMaxTotalMB:          500,
 		BuildNativeNonstream:   true,
-		IgnoreThoughtSignature: true,
-		StripThoughtSignatures: true,
 		BuildChatModels:        true,
 		BuildChatProtocol:      BuildChatProtocolAuto,
 		NonstreamKeepalive:     true,
@@ -347,28 +349,6 @@ func boolField(key string, field func(*Config) *bool) configField {
 			return nil
 		},
 		get: func(c Config) string { return strconv.FormatBool(*field(&c)) },
-	}
-}
-
-// thoughtSignatureField 返回 IGNORE_THOUGHT_SIGNATURE 与 STRIP_THOUGHT_SIGNATURES 互通的读写方式
-func thoughtSignatureField(key string) configField {
-	return configField{
-		key: key,
-		set: func(c *Config, value string) error {
-			parsed, err := strconv.ParseBool(strings.TrimSpace(value))
-			if err != nil {
-				return fmt.Errorf("%s 必须是 true 或 false", key)
-			}
-			c.IgnoreThoughtSignature = parsed
-			c.StripThoughtSignatures = parsed
-			return nil
-		},
-		get: func(c Config) string {
-			if key == "IGNORE_THOUGHT_SIGNATURE" {
-				return strconv.FormatBool(c.IgnoreThoughtSignature)
-			}
-			return strconv.FormatBool(c.StripThoughtSignatures)
-		},
 	}
 }
 
@@ -507,8 +487,8 @@ var configChecks = []configCheck{
 		return nil
 	}},
 	{[]string{"ROUTING_STRATEGY"}, func(c Config) error {
-		if c.RoutingStrategy != "round-robin" && c.RoutingStrategy != "fill-first" {
-			return fmt.Errorf("ROUTING_STRATEGY 必须是 round-robin 或 fill-first")
+		if c.RoutingStrategy != "round-robin" && c.RoutingStrategy != "round-robin-sticky" && c.RoutingStrategy != "fill-first" {
+			return fmt.Errorf("ROUTING_STRATEGY 必须是 round-robin、round-robin-sticky 或 fill-first")
 		}
 		return nil
 	}},
@@ -533,6 +513,10 @@ var configChecks = []configCheck{
 	{[]string{"UPSTREAM_CHANNELS"}, func(c Config) error { return validateUpstreamChannels(c.UpstreamChannels) }},
 	{[]string{"MODEL_MAPPING"}, func(c Config) error {
 		_, err := ParseModelMapping(c.ModelMapping)
+		return err
+	}},
+	{[]string{"MODEL_GROUPS"}, func(c Config) error {
+		_, err := ParseModelGroups(c.ModelGroups)
 		return err
 	}},
 	{[]string{"MODEL_CHANNELS"}, func(c Config) error {
@@ -626,11 +610,6 @@ func Load(path string) (Config, error) {
 			values[field.key] = value
 			cfg.Environment = append(cfg.Environment, field.key)
 		}
-	}
-	if slices.Contains(cfg.Environment, "IGNORE_THOUGHT_SIGNATURE") && !slices.Contains(cfg.Environment, "STRIP_THOUGHT_SIGNATURES") {
-		delete(values, "STRIP_THOUGHT_SIGNATURES")
-	} else if slices.Contains(cfg.Environment, "STRIP_THOUGHT_SIGNATURES") && !slices.Contains(cfg.Environment, "IGNORE_THOUGHT_SIGNATURE") {
-		delete(values, "IGNORE_THOUGHT_SIGNATURE")
 	}
 	for _, field := range configFields {
 		if value, ok := values[field.key]; ok {
@@ -938,6 +917,43 @@ func ParseModelMapping(value string) ([]ModelAlias, error) {
 		mapping = append(mapping, ModelAlias{Alias: alias, Model: strings.TrimPrefix(model, "models/")})
 	}
 	return mapping, nil
+}
+
+// ModelGroup 表示按顺序回退的一组模型
+type ModelGroup struct {
+	Name   string
+	Models []string
+}
+
+// ParseModelGroups 解析逗号分隔的 组名:模型1|模型2，以最后一个冒号分隔，组内模型去掉 models/ 前缀并按首次出现顺序去重
+func ParseModelGroups(value string) ([]ModelGroup, error) {
+	var groups []ModelGroup
+	seen := make(map[string]struct{})
+	for item := range strings.SplitSeq(value, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		index := strings.LastIndexByte(item, ':')
+		name := strings.TrimSpace(item[:max(index, 0)])
+		rawModels := item[index+1:]
+		var models []string
+		for model := range strings.SplitSeq(rawModels, "|") {
+			model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+			if model != "" && !slices.Contains(models, model) {
+				models = append(models, model)
+			}
+		}
+		if index < 0 || name == "" || len(models) == 0 {
+			return nil, fmt.Errorf("MODEL_GROUPS 的每一项写成 组名:模型1|模型2，%q 不符合", item)
+		}
+		if _, exists := seen[name]; exists {
+			return nil, fmt.Errorf("MODEL_GROUPS 中组名 %s 重复", name)
+		}
+		seen[name] = struct{}{}
+		groups = append(groups, ModelGroup{Name: name, Models: models})
+	}
+	return groups, nil
 }
 
 // ParseModelChannels 解析逗号分隔的 模型 ID:通道，返回每个模型限定使用的通道

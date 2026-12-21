@@ -13,7 +13,6 @@ export const messages: Record<TranslationKey, string> = {
   'settings.keepPassword': '空欄で現在のパスワードを維持',
   'settings.adminPasswordRequired': '初回有効化時はパスワードの設定が必要です',
   'settings.buildNative': 'ストリーミング以外のリクエストで Build を優先する',
-  'settings.ignoreThoughtSignature': '過去の思考署名を無視',
   'settings.nonstreamKeepalive': '非ストリーミング リクエストのキープアライブ',
   'settings.fakeStream': '疑似ストリーミング',
   'settings.youtubeLinks': 'YouTube リンクを認識',
@@ -618,6 +617,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': 'アカウントあたりの同時リクエスト数',
   'settings.routingStrategy': 'アカウントの選択方法',
   'settings.routingRoundRobin': 'ラウンドロビン',
+  'settings.routingRoundRobinSticky': 'ラウンドロビン（添付ファイル維持）',
   'settings.accountOrder': 'アカウントの順序',
   'settings.accountOrderHelp':
     '同じアカウントを優先する場合、この順序で使用し、上限到達・クールダウン中・利用不可のときは次のアカウントに切り替えます',
@@ -625,7 +625,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderDown': '{account} を下へ移動',
   'settings.routingFillFirst': '同じアカウントを優先',
   'settings.routingHelp':
-    'ラウンドロビンは順番にアカウントを使い、同じアカウントを優先すると上限到達か利用不可まで同じアカウントを使います',
+    'ラウンドロビンは順番にアカウントを使い、ラウンドロビン（添付ファイル維持）は添付ファイルがキャッシュされたアカウントを優先しつつ順番に使います。同じアカウントを優先すると上限到達か利用不可まで同じアカウントを使います',
   'settings.waaBackend': 'WAA バックエンド',
   'settings.waaBackendCamoufox': 'Camoufox',
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
@@ -837,6 +837,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.branchOf': '{title} のブランチ',
   'pg.camera': 'カメラ',
   'pg.cameraDenied': 'カメラにアクセスできません',
+  'pg.attachmentMissing': '添付ファイルが見つかりません。もう一度アップロードしてください。',
   'pg.capture': '撮影',
   'pg.categoryAgents': 'エージェント',
   'pg.categoryAll': 'すべて',
@@ -2316,8 +2317,6 @@ export const messages: Record<TranslationKey, string> = {
   'settings.authPathHelp': 'アカウントのファイル、ディレクトリ、またはカンマ区切りの複数のパス。',
   'settings.buildNativeHelp':
     '非ストリーミング リクエストは Build を優先し、使えない場合は Playground を使用',
-  'settings.ignoreThoughtSignatureHelp':
-    '複数ターンのチャットでクライアントから送信された思考署名を自動的に削除し、Googleの400署名検証エラーを防ぎます。',
   'settings.nonstreamKeepaliveHelp':
     '結果を待つ間 10 秒ごとに改行を送り、リバースプロキシが接続を切らないようにする',
   'settings.fakeStreamHelp':
@@ -2536,7 +2535,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.help':
     'ここではサービス自身の記録を表示します。今日のリクエストは太平洋時間の午前 0 時（クオータ日）から集計します。クールダウンと使い切りは上流が返した制限エラーに基づき、回復時刻になるとアカウントは自動で選択対象に戻ります。日次の制限は太平洋時間の午前 0 時に、プランの制限は上流が示した時刻に回復します。すべてのアカウントが制限中でも、リクエストは制限中のアカウントへ順に送られ、短いリクエストは完了することがあります。',
   'quota.quotaDay': 'クオータ日 {start} から、日次制限は {reset} に回復（{relative}）',
-  'quota.accounts': '{total} 件のアカウント、{usable} 件がリクエストを受付可能',
   'quota.legend': '凡例',
   'quota.view': '表示方法',
   'quota.byModel': 'モデル別',
@@ -2552,8 +2550,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.statusUnavailable': '利用不可',
   'quota.barHelp':
     '利用可能 {available} · クールダウン中 {cooling} · 使い切り {exhausted} · 利用不可 {unavailable}',
-  'quota.recoversAt': '{time} に回復',
-  'quota.accountToday': '今日 {count} 回のリクエスト',
   'quota.othersAvailable': 'ほかの {count} 件のアカウントは利用可能',
   'quota.othersUnavailable': '{count} 件のアカウントは利用不可（{states}）',
   'quota.othersModels': 'ほかの {count} 件のモデルは利用可能',
@@ -2563,7 +2559,7 @@ export const messages: Record<TranslationKey, string> = {
   'quota.idle': '今日はまだリクエストがなく、クールダウン中や使い切りのアカウントもありません',
   'quota.noAccounts':
     'アカウントがまだありません。アカウントを追加すると、各モデルで今日あと何件のアカウントが使えるかがここに表示されます',
-  'quota.pairsFailed': '今日の使用量を読み込めませんでした：{detail}',
+  'quota.runwayApprox': '約 {duration}',
   'quota.showQuotaDay': 'このページの期間をクオータ日にする',
   'app.panelCrashed':
     'ページでエラーが発生しました。ページを切り替えるか、ブラウザを再読み込みしてもう一度お試しください',
@@ -2864,4 +2860,54 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.live': 'Live のリアルタイム会話の WebSocket を開く',
   'access.ep.liveStandard': '公式 SDK が接続する Gemini API 標準の Live WebSocket を開く',
   'access.ep.robotics': 'Gemini Robotics の WebSocket ストリームを開く',
+  'settings.modelGroups': 'モデルグループ',
+  'settings.addModelGroup': 'モデルグループを追加',
+  'quota.todayUsed': '本日使用',
+  'quota.estRemaining': '推定残り',
+  'channel.search': '検索',
+  'quota.reqCount': '{count} 回',
+  'settings.camoufoxMismatch': '内蔵版（Firefox {major}）と異なるため、おすすめしません',
+  'settings.camoufoxUnavailableCount': '{count} 件の機能が使えません',
+  'settings.camoufoxImpactShared': '共有ブラウザー方式は使えません',
+  'settings.camoufoxImpactIdle': 'アイドル時の CPU 節約が効きません',
+  'settings.camoufoxImpactAntidetect': '検出対策の修正 {count} 件がありません',
+  'settings.camoufoxNotRecommended': 'おすすめしません',
+  'settings.camoufoxSharedUnavailable':
+    '選んだ Camoufox のバージョンは共有ブラウザーに対応していません。内蔵版に戻すか、アカウントごとに 1 つのブラウザーにしてください',
+  'settings.modelGroupsHelp':
+    'グループ名はそのままモデル名として呼び出せます。例：メンバーが gemini-3.8-flash、gemini-4-hydrogen のグループ daily-pool は model=daily-pool でリクエストします。メンバーは順に使い、現在のアカウントで前のモデルを使い切ってから次へ進み、すべて使い切るとアカウントを切り替えます。応答には実際に使ったモデルを記録します。保存後の新規リクエストに適用されます',
+  'settings.camoufoxSource': 'Camoufox のバージョン',
+  'settings.camoufoxSourceHelp':
+    '既定では内蔵版を使います。公式サイトに合わせてあり、このリリースで検証済みです。この PC にある版、指定したパス、ダウンロードした別の版にも切り替えられますが、内蔵版以外はおすすめしません。「内蔵」を選ぶと戻せます。生成サービスを停止して再起動すると反映されます',
+  'settings.camoufoxSourceBuiltin': '内蔵',
+  'settings.camoufoxSourceLocal': 'ローカル',
+  'settings.camoufoxSourcePath': 'パス',
+  'settings.camoufoxSourceDownload': 'ダウンロード',
+  'settings.camoufoxUsingBuiltin': '内蔵版 {version} を使用中',
+  'settings.camoufoxUsingPath': '{path} を使用中',
+  'settings.camoufoxUsingVersion': 'ダウンロードした {version} を使用中',
+  'settings.camoufoxLocalEmpty': 'この PC に Camoufox が見つかりません',
+  'settings.camoufoxLoadFailed': '読み込めませんでした：{detail}',
+  'settings.camoufoxPathPlaceholder': 'Camoufox の実行ファイルまたはそのフォルダー',
+  'settings.camoufoxVersionPick': 'バージョンを選択',
+  'settings.camoufoxVersionManual': 'バージョンタグ（例：159.0-beta.44-stealth.2）',
+  'settings.camoufoxTagBuiltin': '内蔵',
+  'settings.camoufoxTagInstalled': 'ダウンロード済み',
+  'settings.camoufoxTagOtherMajor': 'Firefox {major}',
+  'quota.dailyCap': 'アカウントごとの日次上限',
+  'quota.pairsFailed': '本日の使用量を読み込めませんでした',
+  'quota.quotasFailed': '日次上限と推定残りを読み込めませんでした',
+  'quota.capUp': '最近、通常より {pct} 増加',
+  'quota.capDrop': '最近、通常より {pct} 減少',
+  'settings.groupNamePlaceholder': 'グループ名（クライアントはこれをモデル名として呼び出します）',
+  'settings.addGroupModel': 'モデルを追加',
+  'quota.usableAccounts': '{total} 件中 {usable} 件のアカウントがリクエストを受付可能',
+  'quota.todayUsedHelp': 'クオータ日の開始以降に成功したリクエスト数と入力トークン',
+  'quota.estRemainingHelp':
+    '各アカウントの日次上限から本日の使用量を引いて推定した、プール全体で本日あと成功できるリクエスト数です。2 行目は直近 1 時間のペースであとどれくらい持つかです。展開した行はアカウントごとの値です。',
+  'quota.dailyCapHelp':
+    '1 アカウントが 1 日に成功できるリクエスト数と入力トークンで、アカウントが上限に達した日の使用量から推定します。タグは通常からの直近の変化です。',
+  'settings.moveEarlier': '前へ移動',
+  'settings.moveLater': '後ろへ移動',
+  'settings.removeModelGroup': 'モデルグループを削除',
 }

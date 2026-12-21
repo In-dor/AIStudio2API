@@ -1,6 +1,6 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { api, openAdminEvents } from '@/api'
-import { apiVisible, normalizeModels } from '@/apiModels'
+import { apiVisible } from '@/apiModels'
 import { syncServerClock } from '@/elapsed'
 import { useI18n } from '@/i18n'
 import type {
@@ -479,7 +479,7 @@ function handleAdminEvent(event: AdminEvent): void {
     return
   }
   if (event.type === 'models') {
-    catalogModels.value = normalizeModels(event.data.models)
+    catalogModels.value = event.data.models
     loading.models = false
     return
   }

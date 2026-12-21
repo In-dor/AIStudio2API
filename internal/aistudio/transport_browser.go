@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,7 +27,7 @@ import (
 )
 
 const (
-	// firefoxPingThreshold 是 Firefox network.http.http2.ping-threshold，流式读取静默达到该时长后发送 HTTP/2 PING
+	// firefoxPingThreshold 是 Firefox network.http.http2.ping-threshold，连接持续未收到帧达到该时长时发送 PING
 	firefoxPingThreshold = 58 * time.Second
 	// firefoxPingTimeout 是 Firefox network.http.http2.ping-timeout，PING 超过该时长未应答时关闭连接
 	firefoxPingTimeout = 8 * time.Second
@@ -330,9 +329,6 @@ type browserResponseBody struct {
 	body    io.ReadCloser
 	source  *fhttp.Response
 	trailer stdhttp.Header
-	pool    *firefoxConnPool
-	address string
-	class   requestClass
 }
 
 // newBrowserRoundTripper 创建 Firefox 159 网络形状的 HTTP/2 传输
@@ -450,22 +446,6 @@ type firefoxConnPool struct {
 	dialing map[string]int
 	// added 在池中加入或移出连接、一次拨号结束时关闭并换新，等待的请求据此改用可用的连接或补上拨号
 	added chan struct{}
-}
-
-// poolAddress 返回连接池按主机端口归类使用的地址
-func poolAddress(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	port := u.Port()
-	if port == "" {
-		if strings.EqualFold(u.Scheme, "http") {
-			port = "80"
-		} else {
-			port = "443"
-		}
-	}
-	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // requestClass 标记请求在连接池中的类别：匿名请求（CORS 预检）与携带凭据的请求按类别建连，优先复用本类连接
@@ -590,22 +570,6 @@ func (pool *firefoxConnPool) availableLocked(key string, inverted string) *http2
 	return nil
 }
 
-// retire 让该类别的连接在已有请求结束后关闭，之后的请求不再复用它们
-func (pool *firefoxConnPool) retire(address string, class requestClass) {
-	pool.mu.Lock()
-	conns := pool.conns[poolKey(address, class)]
-	delete(pool.conns, poolKey(address, class))
-	for _, conn := range conns {
-		delete(pool.experienced, conn)
-	}
-	pool.notifyLocked()
-	pool.mu.Unlock()
-	for _, conn := range conns {
-		if conn != nil {
-			go func(c *http2.ClientConn) { _ = c.Shutdown(context.Background()) }(conn)
-		}
-	}
-}
 func (pool *firefoxConnPool) MarkDead(dead *http2.ClientConn) {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
@@ -632,9 +596,7 @@ func (pool *firefoxConnPool) shutdown() {
 	pool.mu.Unlock()
 	for _, list := range conns {
 		for _, conn := range list {
-			if conn != nil {
-				go func(c *http2.ClientConn) { _ = c.Shutdown(context.Background()) }(conn)
-			}
+			go func() { _ = conn.Shutdown(context.Background()) }()
 		}
 	}
 }
@@ -938,7 +900,7 @@ func (transport *browserRoundTripper) RoundTrip(request *stdhttp.Request) (*stdh
 		ProtoMajor:       response.ProtoMajor,
 		ProtoMinor:       response.ProtoMinor,
 		Header:           standardHeader(response.Header),
-		Body:             &browserResponseBody{body: response.Body, source: response, trailer: responseTrailer, pool: transport.pool, address: poolAddress(request.URL), class: requestClassOf(request.Context())},
+		Body:             &browserResponseBody{body: response.Body, source: response, trailer: responseTrailer},
 		ContentLength:    response.ContentLength,
 		TransferEncoding: append([]string(nil), response.TransferEncoding...),
 		Close:            response.Close,
@@ -967,9 +929,6 @@ func (transport *browserRoundTripper) roundTrip(request *fhttp.Request, anonymou
 		if value.err != nil && request.Context().Err() != nil {
 			return nil, request.Context().Err()
 		}
-		if isAbnormalDisruption(value.err) && transport.pool != nil {
-			transport.pool.retire(poolAddress(request.URL), requestClass{anonymous: anonymous})
-		}
 		return value.response, value.err
 	case <-request.Context().Done():
 		go func() {
@@ -981,17 +940,10 @@ func (transport *browserRoundTripper) roundTrip(request *fhttp.Request, anonymou
 	}
 }
 
-// isAbnormalDisruption 判断是否为非正常断流错误（如 unexpected EOF 或 http2: client connection lost），排除正常的 io.EOF 以及主动取消或超时的 context 错误
-func isAbnormalDisruption(err error) bool {
-	return err != nil && err != io.EOF && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
-}
-
 func (body *browserResponseBody) Read(buffer []byte) (int, error) {
 	read, err := body.body.Read(buffer)
 	if err == io.EOF {
 		body.syncTrailer()
-	} else if isAbnormalDisruption(err) && body.pool != nil {
-		body.pool.retire(body.address, body.class)
 	}
 	return read, err
 }
@@ -1003,9 +955,6 @@ func (body *browserResponseBody) Close() error {
 }
 
 func (body *browserResponseBody) syncTrailer() {
-	if body.source == nil {
-		return
-	}
 	clear(body.trailer)
 	for name, values := range body.source.Trailer {
 		body.trailer[name] = append([]string(nil), values...)

@@ -13,7 +13,6 @@ export const messages: Record<TranslationKey, string> = {
   'settings.keepPassword': 'Leave blank to keep current password',
   'settings.adminPasswordRequired': 'Set a password to enable admin sign-in',
   'settings.buildNative': 'Prefer Build for non-streaming requests',
-  'settings.ignoreThoughtSignature': 'Ignore Thought Signatures',
   'settings.nonstreamKeepalive': 'Keep non-streaming requests alive',
   'settings.fakeStream': 'Fake streaming',
   'settings.youtubeLinks': 'Recognize YouTube links',
@@ -614,6 +613,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.perAccountConcurrency': 'Concurrent requests per account',
   'settings.routingStrategy': 'Account selection strategy',
   'settings.routingRoundRobin': 'Round robin',
+  'settings.routingRoundRobinSticky': 'Round robin (media sticky)',
   'settings.accountOrder': 'Account order',
   'settings.accountOrderHelp':
     'Fill first uses these accounts in order and moves to the next one when an account is full, cooling down, or unavailable',
@@ -621,7 +621,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.accountOrderDown': 'Move {account} down',
   'settings.routingFillFirst': 'Fill first',
   'settings.routingHelp':
-    'Round robin rotates accounts. Fill first stays on one account until it is full or unavailable.',
+    'Round robin rotates accounts. Round robin (media sticky) rotates accounts while preferring an account that already caches the request attachments. Fill first stays on one account until it is full or unavailable.',
   'settings.waaBackend': 'WAA backend',
   'settings.waaBackendCamoufox': 'Camoufox',
   'settings.waaBackendSpiderMonkey': 'SpiderMonkey',
@@ -832,6 +832,7 @@ export const messages: Record<TranslationKey, string> = {
   'pg.branchOf': 'Branch of {title}',
   'pg.camera': 'Camera',
   'pg.cameraDenied': 'Camera access was denied',
+  'pg.attachmentMissing': 'This attachment is no longer available. Please upload it again.',
   'pg.capture': 'Capture',
   'pg.categoryAgents': 'Agents',
   'pg.categoryAll': 'All',
@@ -2328,8 +2329,6 @@ export const messages: Record<TranslationKey, string> = {
   'settings.authPathHelp': 'Account file, directory or several comma-separated paths.',
   'settings.buildNativeHelp':
     'Non-streaming requests prefer Build and use Playground when it is unavailable',
-  'settings.ignoreThoughtSignatureHelp':
-    'Strip thought signatures from client history in multi-turn chats to prevent Google 400 signature validation errors with search/grounding.',
   'settings.nonstreamKeepaliveHelp':
     'Write a newline every 10 seconds while waiting so reverse proxies keep the connection open',
   'settings.fakeStreamHelp':
@@ -2547,7 +2546,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.help':
     "This view shows the service's own records: today's requests count from midnight Pacific Time (the quota day); cooldowns and exhaustion come from limit errors returned upstream, and accounts rejoin selection automatically at the reset time; daily limits reset at midnight Pacific Time, and plan limits reset at the time stated upstream. When every account is limited, requests still go to the limited accounts in turn, and shorter requests may complete.",
   'quota.quotaDay': 'Quota day from {start}; daily limits reset {reset} ({relative})',
-  'quota.accounts': '{total} accounts, {usable} can take requests',
   'quota.legend': 'Legend',
   'quota.view': 'View',
   'quota.byModel': 'By model',
@@ -2563,8 +2561,6 @@ export const messages: Record<TranslationKey, string> = {
   'quota.statusUnavailable': 'Unavailable',
   'quota.barHelp':
     'Available {available} · Cooling down {cooling} · Exhausted {exhausted} · Unavailable {unavailable}',
-  'quota.recoversAt': 'Resets {time}',
-  'quota.accountToday': '{count} requests today',
   'quota.othersAvailable': '{count} other accounts available',
   'quota.othersUnavailable': '{count} accounts unavailable ({states})',
   'quota.othersModels': '{count} other models available',
@@ -2573,7 +2569,7 @@ export const messages: Record<TranslationKey, string> = {
   'quota.idle': 'No requests yet today, and no accounts are cooling down or exhausted',
   'quota.noAccounts':
     'No accounts yet. After you add accounts, this shows how many accounts each model still has available today',
-  'quota.pairsFailed': "Could not load today's usage: {detail}",
+  'quota.runwayApprox': '~{duration}',
   'quota.showQuotaDay': 'Set this page’s time range to the quota day',
   'app.panelCrashed': 'This page hit an error. Switch pages or reload the browser and try again',
   'app.panelLoading': 'Loading the page',
@@ -2875,4 +2871,55 @@ export const messages: Record<TranslationKey, string> = {
   'access.ep.live': 'Open a Live WebSocket session',
   'access.ep.liveStandard': 'Open the standard Gemini API Live WebSocket used by the official SDKs',
   'access.ep.robotics': 'Open a Gemini Robotics WebSocket stream',
+  'settings.modelGroups': 'Model groups',
+  'settings.addModelGroup': 'Add model group',
+  'quota.todayUsed': 'Today',
+  'quota.estRemaining': 'Est. left',
+  'channel.search': 'Search',
+  'quota.reqCount': '{count} req',
+  'settings.camoufoxMismatch':
+    'Differs from the built-in version (Firefox {major}); not recommended',
+  'settings.camoufoxUnavailableCount': '{count} features unavailable',
+  'settings.camoufoxImpactShared': 'Shared browser mode is unavailable',
+  'settings.camoufoxImpactIdle': 'The idle CPU saving does not apply',
+  'settings.camoufoxImpactAntidetect': '{count} anti-detection fixes are missing',
+  'settings.camoufoxNotRecommended': 'Not recommended',
+  'settings.camoufoxSharedUnavailable':
+    'The selected Camoufox version does not support a shared browser. Switch back to the built-in version or use one browser per account',
+  'settings.modelGroupsHelp':
+    'Clients can call the group name directly as a model, e.g. group daily-pool with members gemini-3.8-flash and gemini-4-hydrogen is requested as model=daily-pool. Members are used in order: the next one is used only when the previous one is exhausted on the current account, and the account changes only when all are exhausted. Responses report the model actually used. Applies to new requests after saving',
+  'settings.camoufoxSource': 'Camoufox version',
+  'settings.camoufoxSourceHelp':
+    'The built-in version matches the official site and is tested with this release. You can switch to a copy already on this computer, a path you choose, or another downloaded version; versions other than the built-in one are not recommended. Choose “Built-in” to switch back. Takes effect after stopping and starting the generation service',
+  'settings.camoufoxSourceBuiltin': 'Built-in',
+  'settings.camoufoxSourceLocal': 'Local',
+  'settings.camoufoxSourcePath': 'Path',
+  'settings.camoufoxSourceDownload': 'Download',
+  'settings.camoufoxUsingBuiltin': 'Using built-in {version}',
+  'settings.camoufoxUsingPath': 'Using {path}',
+  'settings.camoufoxUsingVersion': 'Using downloaded {version}',
+  'settings.camoufoxLocalEmpty': 'No Camoufox found on this computer',
+  'settings.camoufoxLoadFailed': 'Couldn’t load: {detail}',
+  'settings.camoufoxPathPlaceholder': 'Camoufox executable or its folder',
+  'settings.camoufoxVersionPick': 'Choose a version',
+  'settings.camoufoxVersionManual': 'Version tag, e.g. 159.0-beta.44-stealth.2',
+  'settings.camoufoxTagBuiltin': 'Built-in',
+  'settings.camoufoxTagInstalled': 'Downloaded',
+  'settings.camoufoxTagOtherMajor': 'Firefox {major}',
+  'quota.dailyCap': 'Daily cap per account',
+  'quota.pairsFailed': 'Couldn’t load today’s usage',
+  'quota.quotasFailed': 'Couldn’t load daily caps and estimates',
+  'quota.capUp': 'Recently up {pct} from usual',
+  'quota.capDrop': 'Recently down {pct} from usual',
+  'settings.groupNamePlaceholder': 'Group name, used by clients as the model name',
+  'settings.addGroupModel': 'Add model',
+  'quota.usableAccounts': '{usable} of {total} accounts can take requests',
+  'quota.todayUsedHelp': 'Successful requests and input tokens since the quota day started',
+  'quota.estRemainingHelp':
+    'Successful requests the pool can still make today, estimated as each account’s daily cap minus today’s use. The second line is how long that lasts at the last hour’s rate. Expanded rows show single accounts.',
+  'quota.dailyCapHelp':
+    'Successful requests and input tokens one account can use per day, estimated from past days when accounts ran out. The tag shows the latest change from the usual cap.',
+  'settings.moveEarlier': 'Move earlier',
+  'settings.moveLater': 'Move later',
+  'settings.removeModelGroup': 'Delete model group',
 }

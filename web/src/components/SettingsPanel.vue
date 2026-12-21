@@ -27,9 +27,11 @@ import { SliderRange, SliderRoot, SliderThumb, SliderTrack } from 'reka-ui'
 import AccountFilterMenu from './AccountFilterMenu.vue'
 import AccountOrderList from './AccountOrderList.vue'
 import ApiKeyInput from './ApiKeyInput.vue'
+import CamoufoxSource from './CamoufoxSource.vue'
 import DetailDialog from './DetailDialog.vue'
 import DurationInput from './DurationInput.vue'
 import ModelAccountRows from './ModelAccountRows.vue'
+import ModelGroupRows from './ModelGroupRows.vue'
 import PairRows from './PairRows.vue'
 import PathList from './PathList.vue'
 import SettingRow from './SettingRow.vue'
@@ -137,9 +139,9 @@ const sections: {
     icon: 'boxes',
     fields: [
       'model_mapping',
+      'model_groups',
       'model_channels',
       'model_accounts',
-      'ignore_thought_signature',
       'nonstream_keepalive',
       'fake_stream',
       'output_continuation_step',
@@ -149,6 +151,7 @@ const sections: {
       'google_search',
       'continuation_rewrite',
       'continuation_prompt',
+      'strip_thought_signatures',
     ],
   },
   {
@@ -179,7 +182,7 @@ const sections: {
     id: 'advanced',
     label: 'settings.section.advanced',
     icon: 'settings',
-    fields: ['camoufox_headed', 'camoufox_browser_mode'],
+    fields: ['camoufox_headed', 'camoufox_browser_mode', 'camoufox_path', 'camoufox_version'],
   },
 ]
 const section = useQueryParam<SectionID>(
@@ -479,14 +482,6 @@ function environmentKey(field: keyof ServiceConfig): string | undefined {
   return props.config?.environment.includes(key) ? key : undefined
 }
 
-const ignoreThoughtSignature = computed({
-  get: () => Boolean(form.ignore_thought_signature),
-  set: (value: boolean) => {
-    form.ignore_thought_signature = value
-    form.strip_thought_signatures = value
-  },
-})
-
 const apiKeyList = computed(() => splitKeys(form.proxy_api_key ?? ''))
 
 // writeKeyAccounts 按 API key 的顺序写回 api_key_accounts，去掉已不在 key 列表中的绑定
@@ -680,6 +675,28 @@ async function restartService(): Promise<void> {
 
 const editableFields = new Set<keyof ServiceConfig>(sections.flatMap((item) => item.fields))
 
+// camoufoxSaved 表示 Camoufox 来源与已保存的配置相同，此时后端给的提醒对应页面上显示的选择
+const camoufoxSaved = computed(
+  () =>
+    form.camoufox_path === props.config?.camoufox_path &&
+    form.camoufox_version === props.config?.camoufox_version,
+)
+
+// camoufoxWarning 与 camoufoxFeatures 是所选 Camoufox 与内置版本不一致的提醒与不可用的功能，与内置相同时为空
+const camoufoxWarning = computed(() =>
+  camoufoxSaved.value ? (props.config?.camoufox_version_warning ?? '') : '',
+)
+const camoufoxFeatures = computed(() =>
+  camoufoxSaved.value ? (props.config?.camoufox_unavailable_features ?? []) : [],
+)
+
+// sharedUnavailable 表示所选 Camoufox 不支持共用浏览器方式而该行选了共用
+const sharedUnavailable = computed(
+  () =>
+    form.camoufox_browser_mode === 'shared' &&
+    camoufoxFeatures.value.some((item) => item.startsWith('共用浏览器方式')),
+)
+
 function resetForm(config: ServiceConfig): void {
   Object.assign(form, JSON.parse(JSON.stringify(config)) as ServiceConfig)
   adminPassword.value = ''
@@ -699,7 +716,6 @@ function syncConfig(next: ServiceConfig, previous: ServiceConfig | null | undefi
     }
     ;(form as Record<string, unknown>)[key] = cloned[key]
   }
-  form.strip_thought_signatures = form.ignore_thought_signature
 }
 
 watch(
@@ -1182,6 +1198,9 @@ async function saveConfig(): Promise<void> {
             >
               <UiSelect id="setting-routing" v-model="form.routing_strategy" :class="inputClass">
                 <option value="round-robin">{{ t('settings.routingRoundRobin') }}</option>
+                <option value="round-robin-sticky">
+                  {{ t('settings.routingRoundRobinSticky') }}
+                </option>
                 <option value="fill-first">{{ t('settings.routingFillFirst') }}</option>
               </UiSelect>
             </SettingRow>
@@ -1622,6 +1641,26 @@ async function saveConfig(): Promise<void> {
               />
             </SettingRow>
             <SettingRow
+              :label="t('settings.modelGroups')"
+              group-id="setting-model-groups"
+              wide
+              :description="t('settings.modelGroupsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('model_groups')"
+              :env="environmentKey('model_groups')"
+            >
+              <ModelGroupRows
+                role="group"
+                aria-labelledby="setting-model-groups-label"
+                :value="form.model_groups"
+                :models="modelIDs"
+                :name-placeholder="t('settings.groupNamePlaceholder')"
+                :model-placeholder="t('settings.addGroupModel')"
+                :add-label="t('settings.addModelGroup')"
+                @change="form.model_groups = $event"
+              />
+            </SettingRow>
+            <SettingRow
               :label="t('settings.modelChannels')"
               group-id="setting-model-channels"
               wide
@@ -1662,19 +1701,6 @@ async function saveConfig(): Promise<void> {
                 :add-label="t('settings.addModelChannel')"
                 @change="form.model_accounts = $event"
               />
-            </SettingRow>
-            <SettingRow
-              :label="t('settings.ignoreThoughtSignature')"
-              control-id="setting-ignore-thought-signature"
-              :description="t('settings.ignoreThoughtSignatureHelp')"
-              effect="immediate"
-              :changed="changedFields.has('ignore_thought_signature')"
-              :env="
-                environmentKey('ignore_thought_signature') ||
-                environmentKey('strip_thought_signatures')
-              "
-            >
-              <UiSwitch id="setting-ignore-thought-signature" v-model="ignoreThoughtSignature" />
             </SettingRow>
             <SettingRow
               :label="t('settings.nonstreamKeepalive')"
@@ -1807,6 +1833,19 @@ async function saveConfig(): Promise<void> {
                 :disabled="!form.continuation_rewrite"
                 rows="4"
                 spellcheck="false"
+              />
+            </SettingRow>
+            <SettingRow
+              :label="t('settings.stripThoughtSignatures')"
+              control-id="setting-strip-thought-signatures"
+              :description="t('settings.stripThoughtSignaturesHelp')"
+              effect="immediate"
+              :changed="changedFields.has('strip_thought_signatures')"
+              :env="environmentKey('strip_thought_signatures')"
+            >
+              <UiSwitch
+                id="setting-strip-thought-signatures"
+                v-model="form.strip_thought_signatures"
               />
             </SettingRow>
           </template>
@@ -2114,6 +2153,39 @@ async function saveConfig(): Promise<void> {
                   {{ t(option.label) }}
                 </option>
               </UiSelect>
+              <template v-if="sharedUnavailable" #note>
+                <p class="mt-1 flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+                  <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+                  {{ t('settings.camoufoxSharedUnavailable') }}
+                </p>
+              </template>
+            </SettingRow>
+            <SettingRow
+              :label="t('settings.camoufoxSource')"
+              group-id="setting-camoufox-source"
+              :description="t('settings.camoufoxSourceHelp')"
+              effect="service"
+              :changed="changedFields.has('camoufox_path') || changedFields.has('camoufox_version')"
+              :env="environmentKey(form.camoufox_path ? 'camoufox_path' : 'camoufox_version')"
+              :disabled="form.waa_backend !== 'camoufox'"
+            >
+              <CamoufoxSource
+                role="group"
+                aria-labelledby="setting-camoufox-source-label"
+                :path="form.camoufox_path"
+                :version="form.camoufox_version"
+                :builtin-version="config.camoufox_builtin_version"
+                :warning="camoufoxWarning"
+                :features="camoufoxFeatures"
+                :builtin-major="config.camoufox_firefox_major"
+                :disabled="form.waa_backend !== 'camoufox'"
+                @change="
+                  (path, version) => {
+                    form.camoufox_path = path
+                    form.camoufox_version = version
+                  }
+                "
+              />
             </SettingRow>
           </template>
         </div>

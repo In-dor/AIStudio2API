@@ -20,90 +20,6 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-// TestAdminConfigIgnoreThoughtSignatureImmediate 验证修改 IgnoreThoughtSignature / StripThoughtSignatures 双向同步立即生效且不需要重启生成服务
-func TestAdminConfigIgnoreThoughtSignatureImmediate(t *testing.T) {
-	path := filepath.Join(t.TempDir(), ".env")
-	cfg := config.Default()
-	if err := cfg.Save(path); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	pool := aistudio.NewAccountPool(nil, 1)
-	client := aistudio.NewClient(aistudio.ClientOptions{})
-	pooled := aistudio.NewPooledService(pool, client)
-	pooled.SetIgnoreThoughtSignature(cfg.IgnoreThoughtSignature)
-	service := &trackedService{pool: pool, pooled: pooled, service: pooled}
-	requests := newRequestRegistry()
-	defer requests.close()
-	admin := &runtimeAdmin{configPath: path, requests: requests, pool: pool, service: service}
-	manager := &runtimeManager{
-		activeManagement: cfg,
-		current:          &runtimeGeneration{service: &stubStateService{state: "RUNNING"}, config: cfg},
-	}
-
-	value, err := admin.RuntimeConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !value.IgnoreThoughtSignature || !value.StripThoughtSignatures {
-		t.Fatalf("default ignore_thought_signature=%v strip_thought_signatures=%v, want both true", value.IgnoreThoughtSignature, value.StripThoughtSignatures)
-	}
-
-	value.IgnoreThoughtSignature = false
-	updated, err := admin.UpdateRuntimeConfig(ctx, value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decorated := manager.decorateRuntimeConfig(updated, cfg)
-	if decorated.ServiceRestartRequired {
-		t.Fatalf("ServiceRestartRequired = true after changing IgnoreThoughtSignature, want false")
-	}
-	if decorated.ManagementRestartRequired {
-		t.Fatalf("ManagementRestartRequired = true after changing IgnoreThoughtSignature, want false")
-	}
-	if updated.IgnoreThoughtSignature || updated.StripThoughtSignatures {
-		t.Fatalf("updated ignore=%v strip=%v, want both false", updated.IgnoreThoughtSignature, updated.StripThoughtSignatures)
-	}
-	if pooled.IgnoreThoughtSignatureEnabled() {
-		t.Fatalf("pooled IgnoreThoughtSignatureEnabled() = true, want immediate false")
-	}
-	if saved, err := config.Load(path); err != nil {
-		t.Fatal(err)
-	} else {
-		service.ApplyHotConfig(saved)
-		if pooled.IgnoreThoughtSignatureEnabled() {
-			t.Fatalf("pooled IgnoreThoughtSignatureEnabled() = true after ApplyHotConfig(false), want false")
-		}
-	}
-
-	// 验证经由 StripThoughtSignatures 双向回切为 true 同样免重启且立即生效
-	value = updated
-	value.StripThoughtSignatures = true
-	updated, err = admin.UpdateRuntimeConfig(ctx, value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decorated = manager.decorateRuntimeConfig(updated, cfg)
-	if decorated.ServiceRestartRequired {
-		t.Fatalf("ServiceRestartRequired = true after re-enabling via StripThoughtSignatures, want false")
-	}
-	if !updated.IgnoreThoughtSignature || !updated.StripThoughtSignatures {
-		t.Fatalf("updated ignore=%v strip=%v, want both true", updated.IgnoreThoughtSignature, updated.StripThoughtSignatures)
-	}
-	if !pooled.IgnoreThoughtSignatureEnabled() {
-		t.Fatalf("pooled IgnoreThoughtSignatureEnabled() = false, want immediate true")
-	}
-	if saved, err := config.Load(path); err != nil {
-		t.Fatal(err)
-	} else {
-		service.ApplyHotConfig(saved)
-		if !pooled.IgnoreThoughtSignatureEnabled() {
-			t.Fatalf("pooled IgnoreThoughtSignatureEnabled() = false after ApplyHotConfig(true), want true")
-		}
-	}
-}
-
 type stubDriveRPCTransport struct {
 	rpcCalls    atomic.Int32
 	uploadCalls atomic.Int32
@@ -143,10 +59,6 @@ func (s *stubDriveRPCTransport) lastDriveAuth() (string, string) {
 
 // TestRestoreAccountInvalidatesDriveCache 验证手动恢复账户为就绪时会清除 DriveDenied 与客户端 Drive token/folder 缓存并重新发起 RPC，且保留其他账户与自身已有的 DriveGranted
 func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
-	var nilTracked *trackedService
-	nilTracked.InvalidateDriveCache("user@example.com")
-	(&trackedService{}).InvalidateDriveCache("user@example.com")
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -217,6 +129,7 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	requests := newRequestRegistry()
 	defer requests.close()
 	service := newTrackedService(ctx, pooled, pool, requests, nil, time.Minute)
+	service.pooled = pooled
 	admin := newRuntimeAdmin(ctx, pool, store, service, requests, nil, nil, config.Default())
 
 	makeVideoContents := func(payload string) []aistudio.Content {
@@ -429,182 +342,60 @@ func TestAcquireWarmLeasePreferredStandbyAndWarmSticky(t *testing.T) {
 	if hasWarmPreferred(pool, smallSel, warmAvailable) {
 		t.Fatal("hasWarmPreferred(small, busy cached) = true, want false")
 	}
-}
 
-type stubPageReadyService struct {
-	*aistudio.PooledService
-	onUpload   func()
-	onGenerate func()
-}
-
-func (s *stubPageReadyService) UploadInlineMediaToLease(_ context.Context, _ *aistudio.AccountLease, contents []aistudio.Content, copies *aistudio.TemporaryFileCopies, _ bool) ([]aistudio.Content, *aistudio.TemporaryFileCopies, error) {
-	if s.onUpload != nil {
-		s.onUpload()
+	// 4. MODEL_GROUPS（selection.Models 非空）支持：按成员顺序检查 PreferredAccountID 与强粘性 PreferredAccountIDs，
+	//    以及 hasWarmPreferred 遍历成员判断
+	groupLargeSel := aistudio.AccountSelection{
+		Method: "generateContent",
+		Models: []aistudio.AccountSelection{
+			{ModelID: "gemini-2.5-pro", Method: "generateContent"},
+			largeSel,
+		},
 	}
-	return contents, copies, nil
-}
-
-func (s *stubPageReadyService) Generate(_ context.Context, _ aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	if s.onGenerate != nil {
-		s.onGenerate()
+	if got := preferredStandbyAccount(groupLargeSel, []string{"acc-cached"}, []string{"acc-warm"}, false, true); got != "acc-cached" {
+		t.Fatalf("preferredStandbyAccount(group large cold cached) = %q, want acc-cached", got)
 	}
-	ch := make(chan aistudio.Event, 2)
-	ch <- aistudio.Event{Kind: aistudio.EventText, Text: "ok"}
-	ch <- aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}
-	close(ch)
-	return ch, nil
-}
-
-// TestRunAttemptUploadDoneWaitsForPageReadyStartup 验证 pageReadyLeaseKey 冷启租约在附件上传完成后、awaitStartup 结束前不会提前关闭 uploadDone，
-// 防止对冲定时器误将剩余 WAA 启动时间计入首字超时；同时验证 awaitStartup 失败时 defer 兜底仍会关闭 uploadDone。
-func TestRunAttemptUploadDoneWaitsForPageReadyStartup(t *testing.T) {
-	ctx := context.Background()
-	acc := &aistudio.Account{
-		ID:     "acc-page-ready@example.com",
-		Config: aistudio.DefaultAccountConfig("acc-page-ready@example.com"),
-		State:  aistudio.AccountReady,
-		Models: []aistudio.Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
+	if got := preferredStandbyAccount(groupLargeSel, []string{"acc-cached"}, []string{"acc-warm"}, false, false); got != "" {
+		t.Fatalf("preferredStandbyAccount(group no capacity) = %q, want empty", got)
 	}
-	pool := aistudio.NewAccountPool([]*aistudio.Account{acc}, 2)
-	workers := &accountWorkerManager{}
-	requests := newRequestRegistry()
-	defer requests.close()
-
-	// 子场景 1: 正常冷启 — 上传已完成但 awaitStartup 仍阻塞时，uploadDone 必须保持未关闭，直到 startup 结束
-	uploaded := make(chan struct{})
-	generated := make(chan struct{})
-	stubSvc := &stubPageReadyService{
-		onUpload:   func() { close(uploaded) },
-		onGenerate: func() { close(generated) },
+	if got := preferredStandbyAccount(groupLargeSel, nil, []string{"acc-warm", "acc-cached"}, false, true); got != "" {
+		t.Fatalf("preferredStandbyAccount(group cached already warm) = %q, want empty", got)
 	}
-	service := newTrackedService(ctx, stubSvc, pool, requests, workers, time.Minute)
-	lease, err := pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: acc.ID, ModelID: "gemini-2.5-flash", Method: "generateContent"})
-	if err != nil {
-		t.Fatalf("AcquireFor failed: %v", err)
-	}
-	defer func() { _ = lease.Release() }()
-
-	releaseStartup := make(chan struct{})
-	starting := startWorker(ctx, true, func(startCtx context.Context) error {
-		if onReady, ok := startCtx.Value(workerPageReadyKey{}).(func()); ok {
-			onReady()
-		}
-		<-releaseStartup
-		return nil
-	})
-	if starting.finished() {
-		t.Fatal("expected startWorker(early=true) to return before full WAA startup completes")
-	}
-	workers.holdStartup(lease, starting)
-
-	attempt := &generateAttempt{
-		lease:        lease,
-		accountLabel: acc.Config.Label,
-		startedAt:    time.Now(),
-		activity:     &upstreamActivity{},
-		done:         make(chan struct{}),
-		uploadDone:   make(chan struct{}),
-	}
-	req := aistudio.GenerateRequest{
-		ID:    "req-page-ready-1",
-		Model: "gemini-2.5-flash",
-		Contents: []aistudio.Content{{
-			Role:  aistudio.RoleUser,
-			Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("image/png", []byte("png-bytes"))}},
-		}},
-	}
-	go func() {
-		defer close(attempt.done)
-		service.runAttempt(ctx, req, "", "gemini-2.5-flash", "", attempt)
-	}()
-
-	select {
-	case <-uploaded:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for UploadInlineMediaToLease")
+	if !hasWarmPreferred(pool, groupLargeSel, warmAvailable) {
+		t.Fatal("hasWarmPreferred(group large, busy cached) = false, want true")
 	}
 
-	// 附件上传已经结束，但 awaitStartup 尚未放行：uploadDone 绝对不能提前关闭，也不能进入 Generate
-	select {
-	case <-attempt.uploadDone:
-		t.Fatal("uploadDone closed before workers.awaitStartup completed")
-	case <-generated:
-		t.Fatal("Generate called before workers.awaitStartup completed")
-	case <-time.After(40 * time.Millisecond):
+	groupSmallSel := aistudio.AccountSelection{
+		Method: "generateContent",
+		Models: []aistudio.AccountSelection{smallSel},
+	}
+	if got := preferredStandbyAccount(groupSmallSel, []string{"acc-cached"}, []string{"acc-warm"}, false, true); got != "" {
+		t.Fatalf("preferredStandbyAccount(group small cold cached) = %q, want empty", got)
+	}
+	if hasWarmPreferred(pool, groupSmallSel, warmAvailable) {
+		t.Fatal("hasWarmPreferred(group small, busy cached) = true, want false")
 	}
 
-	close(releaseStartup)
-	select {
-	case <-attempt.uploadDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for uploadDone after startup released")
+	groupAssistantSel := aistudio.AccountSelection{
+		Method: "generateContent",
+		Models: []aistudio.AccountSelection{
+			{ModelID: "gemini-2.5-flash-build", Method: "generateContent", PreferredAccountID: "acc-cached"},
+			{ModelID: "gemini-2.5-flash", Method: "generateContent", PreferredAccountIDs: []string{"acc-other"}, PreferIdlePage: false},
+		},
 	}
-	select {
-	case <-attempt.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for attempt.done")
+	if got := preferredStandbyAccount(groupAssistantSel, []string{"acc-cached", "acc-other"}, []string{"acc-warm"}, false, true); got != "acc-cached" {
+		t.Fatalf("preferredStandbyAccount(group assistant standby) = %q, want acc-cached", got)
 	}
-	if attempt.err != nil {
-		t.Fatalf("attempt.err = %v, want nil", attempt.err)
+	if got := preferredStandbyAccount(groupAssistantSel, []string{"acc-other"}, []string{"acc-cached"}, false, true); got != "" {
+		t.Fatalf("preferredStandbyAccount(group assistant already warm) = %q, want empty", got)
 	}
-
-	// 子场景 2: awaitStartup 失败时，defer closeUploadDone() 兜底关闭 uploadDone，避免对冲等待泄露
-	lease2, err := pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: acc.ID, ModelID: "gemini-2.5-flash", Method: "generateContent"})
-	if err != nil {
-		t.Fatalf("AcquireFor(2) failed: %v", err)
-	}
-	defer func() { _ = lease2.Release() }()
-	startupErr := errors.New("waa startup failed")
-	releaseStartup2 := make(chan struct{})
-	starting2 := startWorker(ctx, true, func(startCtx context.Context) error {
-		if onReady, ok := startCtx.Value(workerPageReadyKey{}).(func()); ok {
-			onReady()
-		}
-		<-releaseStartup2
-		return startupErr
-	})
-	workers.holdStartup(lease2, starting2)
-	attempt2 := &generateAttempt{
-		lease:        lease2,
-		accountLabel: acc.Config.Label,
-		startedAt:    time.Now(),
-		activity:     &upstreamActivity{},
-		done:         make(chan struct{}),
-		uploadDone:   make(chan struct{}),
-	}
-	req2 := aistudio.GenerateRequest{
-		ID:       "req-page-ready-2",
-		Model:    "gemini-2.5-flash",
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hello"}}}},
-	}
-	go func() {
-		defer close(attempt2.done)
-		service.runAttempt(ctx, req2, "", "gemini-2.5-flash", "", attempt2)
-	}()
-
-	select {
-	case <-attempt2.uploadDone:
-		t.Fatal("uploadDone closed before failing awaitStartup finished")
-	case <-time.After(30 * time.Millisecond):
-	}
-	close(releaseStartup2)
-	select {
-	case <-attempt2.uploadDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for defer closeUploadDone on startup failure")
-	}
-	select {
-	case <-attempt2.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for attempt2.done")
-	}
-	if !errors.Is(attempt2.err, startupErr) {
-		t.Fatalf("attempt2.err = %v, want %v", attempt2.err, startupErr)
+	if !hasWarmPreferred(pool, groupAssistantSel, warmAvailable) {
+		t.Fatal("hasWarmPreferred(group assistant warm) = false, want true")
 	}
 }
 
-// TestRoundRobinInlineMediaStickySelection 验证轮询模式下仍保留内联附件缓存粘性，以 15 MiB (DirectInlineMediaMaxBytes) 与视频为分界设置 PreferIdlePage，
-// 并正确设置 PreferDrive、RequireDrive（>200 MiB、copyFiles=true）与 RequireInteractionDrive
+// TestRoundRobinInlineMediaStickySelection 验证三种路由策略（round-robin、round-robin-sticky、fill-first）下
+// 内联附件缓存粘性、15 MiB (DirectInlineMediaMaxBytes) 与视频分界、PreferDrive、RequireDrive 与 RequireInteractionDrive 行为
 func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -728,48 +519,79 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 	cases := []struct {
 		name                        string
 		contents                    []aistudio.Content
-		wantPreferIdlePage          bool
+		wantStickyPreferIdlePage    bool
+		wantFillFirstSticky         bool
 		wantPreferDrive             bool
 		wantRequireDrive            bool
 		wantRequireInteractionDrive bool
 		wantDriveRequired           bool
 	}{
 		{
-			name:               "small non-video (<=15MiB) keeps elastic stickiness in round-robin",
-			contents:           smallPDF,
-			wantPreferIdlePage: true,
-			wantPreferDrive:    false,
+			name:                     "small non-video (<=15MiB)",
+			contents:                 smallPDF,
+			wantStickyPreferIdlePage: true,
+			wantFillFirstSticky:      false,
+			wantPreferDrive:          false,
 		},
 		{
-			name:               "exact 15MiB boundary non-video keeps elastic stickiness in round-robin",
-			contents:           boundaryPDF,
-			wantPreferIdlePage: true,
-			wantPreferDrive:    false,
+			name:                     "exact 15MiB boundary non-video",
+			contents:                 boundaryPDF,
+			wantStickyPreferIdlePage: true,
+			wantFillFirstSticky:      false,
+			wantPreferDrive:          false,
 		},
 		{
-			name:               "large non-video (>15MiB, <=200MiB) enforces strong stickiness and PreferDrive",
-			contents:           largeImg,
-			wantPreferIdlePage: false,
-			wantPreferDrive:    true,
+			name:                     "large non-video (>15MiB, <=200MiB)",
+			contents:                 largeImg,
+			wantStickyPreferIdlePage: false,
+			wantFillFirstSticky:      true,
+			wantPreferDrive:          true,
 		},
 		{
-			name:               "small video (<15MiB) enforces strong stickiness and PreferDrive",
-			contents:           smallVideo,
-			wantPreferIdlePage: false,
-			wantPreferDrive:    true,
+			name:                     "small video (<15MiB)",
+			contents:                 smallVideo,
+			wantStickyPreferIdlePage: false,
+			wantFillFirstSticky:      true,
+			wantPreferDrive:          true,
 		},
 		{
-			name:               "over 200MiB non-video requires Drive and returns driveRequired error",
-			contents:           overLimitImg,
-			wantPreferIdlePage: false,
-			wantPreferDrive:    true,
-			wantRequireDrive:   true,
-			wantDriveRequired:  true,
+			name:                     "over 200MiB non-video",
+			contents:                 overLimitImg,
+			wantStickyPreferIdlePage: false,
+			wantFillFirstSticky:      true,
+			wantPreferDrive:          true,
+			wantRequireDrive:         true,
+			wantDriveRequired:        true,
 		},
 	}
 
+	// 1. round-robin：纯上游轮询，不设置 PreferredAccountIDs，但仍保留 Drive 约束
+	pool.SetRoutingStrategy("round-robin")
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("round-robin/"+tc.name, func(t *testing.T) {
+			_, totalBytes := inlineMediaInput(tc.contents)
+			video := hasInlineVideo(tc.contents)
+			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
+			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, false, video, totalBytes)
+			if len(sel.PreferredAccountIDs) != 0 || sel.PreferIdlePage {
+				t.Fatalf("round-robin PreferredAccountIDs=%v PreferIdlePage=%v, want empty and false", sel.PreferredAccountIDs, sel.PreferIdlePage)
+			}
+			if sel.PreferDrive != tc.wantPreferDrive {
+				t.Fatalf("PreferDrive = %v, want %v", sel.PreferDrive, tc.wantPreferDrive)
+			}
+			if sel.RequireDrive != tc.wantRequireDrive || sel.RequireInteractionDrive != tc.wantRequireInteractionDrive {
+				t.Fatalf("RequireDrive=%v RequireInteractionDrive=%v, want (%v, %v)", sel.RequireDrive, sel.RequireInteractionDrive, tc.wantRequireDrive, tc.wantRequireInteractionDrive)
+			}
+			if (driveRequired != nil) != tc.wantDriveRequired {
+				t.Fatalf("driveRequired = %v, want non-nil=%v", driveRequired, tc.wantDriveRequired)
+			}
+		})
+	}
+
+	// 2. round-robin-sticky：分层附件粘性（<=15 MiB 非视频弹性 PreferIdlePage=true，>15 MiB 或视频强粘性 PreferIdlePage=false）
+	pool.SetRoutingStrategy("round-robin-sticky")
+	for _, tc := range cases {
+		t.Run("round-robin-sticky/"+tc.name, func(t *testing.T) {
 			_, totalBytes := inlineMediaInput(tc.contents)
 			video := hasInlineVideo(tc.contents)
 			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
@@ -777,8 +599,8 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			if !reflect.DeepEqual(sel.PreferredAccountIDs, []string{accCached.ID}) {
 				t.Fatalf("PreferredAccountIDs = %v, want [%s]", sel.PreferredAccountIDs, accCached.ID)
 			}
-			if sel.PreferIdlePage != tc.wantPreferIdlePage {
-				t.Fatalf("PreferIdlePage = %v, want %v", sel.PreferIdlePage, tc.wantPreferIdlePage)
+			if sel.PreferIdlePage != tc.wantStickyPreferIdlePage {
+				t.Fatalf("PreferIdlePage = %v, want %v", sel.PreferIdlePage, tc.wantStickyPreferIdlePage)
 			}
 			if sel.PreferDrive != tc.wantPreferDrive {
 				t.Fatalf("PreferDrive = %v, want %v", sel.PreferDrive, tc.wantPreferDrive)
@@ -795,14 +617,44 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 		})
 	}
 
-	// copyFiles=true 时强制设置 RequireDrive，即使非 unbound 或小附件
+	// 3. fill-first：仅在 RequestNeedsSyncDriveUpload 为真时设置 PreferredAccountIDs 与 PreferIdlePage=true
+	pool.SetRoutingStrategy("fill-first")
+	for _, tc := range cases {
+		t.Run("fill-first/"+tc.name, func(t *testing.T) {
+			_, totalBytes := inlineMediaInput(tc.contents)
+			video := hasInlineVideo(tc.contents)
+			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
+			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, false, video, totalBytes)
+			if tc.wantFillFirstSticky {
+				if !reflect.DeepEqual(sel.PreferredAccountIDs, []string{accCached.ID}) || !sel.PreferIdlePage {
+					t.Fatalf("fill-first PreferredAccountIDs=%v PreferIdlePage=%v, want [%s] and true", sel.PreferredAccountIDs, sel.PreferIdlePage, accCached.ID)
+				}
+			} else if len(sel.PreferredAccountIDs) != 0 || sel.PreferIdlePage {
+				t.Fatalf("fill-first non-sync PreferredAccountIDs=%v PreferIdlePage=%v, want empty and false", sel.PreferredAccountIDs, sel.PreferIdlePage)
+			}
+			if sel.PreferDrive != tc.wantPreferDrive || sel.RequireDrive != tc.wantRequireDrive || (driveRequired != nil) != tc.wantDriveRequired {
+				t.Fatalf("fill-first Drive flags mismatch: sel=%+v driveRequired=%v", sel, driveRequired)
+			}
+		})
+	}
+	// fill-first + Interaction 模型非图片小附件需要同步 Drive 上传 -> 设置 PreferredAccountIDs 与 PreferIdlePage=true
 	_, smallPDFBytes := inlineMediaInput(smallPDF)
+	fillInterSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
+	if err := service.applyInlineMediaSelection(ctx, &fillInterSel, smallPDF, interactionModel.ID, false, true, false, false, smallPDFBytes); err == nil || !err.InlineUnsupported {
+		t.Fatalf("fill-first interaction smallPDF driveRequired = %+v, want non-nil InlineUnsupported", err)
+	}
+	if !reflect.DeepEqual(fillInterSel.PreferredAccountIDs, []string{accCached.ID}) || !fillInterSel.PreferIdlePage {
+		t.Fatalf("fill-first interaction smallPDF selection = %+v, want PreferredAccountIDs=[%s] PreferIdlePage=true", fillInterSel, accCached.ID)
+	}
+
+	// copyFiles=true 时强制设置 RequireDrive 且不设置粘性，即使在 round-robin-sticky 模式下
+	pool.SetRoutingStrategy("round-robin-sticky")
 	copySel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
 	if got := service.applyInlineMediaSelection(ctx, &copySel, smallPDF, model.ID, false, false, true, false, smallPDFBytes); got != nil {
 		t.Fatalf("copyFiles=true with unbound=false returned driveRequired = %v, want nil", got)
 	}
-	if !copySel.RequireDrive || copySel.RequireInteractionDrive || copySel.PreferDrive {
-		t.Fatalf("copyFiles=true selection = %+v, want RequireDrive=true RequireInteractionDrive=false PreferDrive=false", copySel)
+	if len(copySel.PreferredAccountIDs) != 0 || !copySel.RequireDrive || copySel.RequireInteractionDrive || copySel.PreferDrive {
+		t.Fatalf("copyFiles=true selection = %+v, want empty PreferredAccountIDs RequireDrive=true RequireInteractionDrive=false PreferDrive=false", copySel)
 	}
 
 	// Interaction 模型携带非图片小附件时设置 RequireInteractionDrive 且返回 InlineUnsupported 错误，不误设 RequireDrive

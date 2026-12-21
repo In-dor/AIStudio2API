@@ -11,7 +11,7 @@ import {
 } from 'vue'
 import { parseAccountBindings } from '@/accountBindings'
 import { api } from '@/api'
-import { apiVisible, buildChatModel, hiddenModels, modelMethods } from '@/apiModels'
+import { apiVisible, buildChatModel, hiddenModels } from '@/apiModels'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import { clearSearchOnEscape } from '@/keyboard'
 import { capabilityNames, outputLimit, priceLines, tokenLimit } from '@/playground/catalog'
@@ -198,7 +198,7 @@ function clearFilters(): void {
 
 const methods = computed(() =>
   keepSelected(
-    [...new Set(props.models.flatMap((model) => modelMethods(model)))].sort((left, right) =>
+    [...new Set(props.models.flatMap((model) => model.methods))].sort((left, right) =>
       left.localeCompare(right),
     ),
     selectedMethod.value,
@@ -209,15 +209,14 @@ const methods = computed(() =>
 const filteredModels = computed(() => {
   const term = query.value.trim().toLowerCase()
   return props.models.filter((model) => {
-    const supportedMethods = modelMethods(model)
     const capabilities = capabilityNames(model, t)
     const matchesQuery =
       term === '' ||
-      [model.id, model.name, model.description ?? '', ...supportedMethods, ...capabilities].some(
+      [model.id, model.name, model.description ?? '', ...model.methods, ...capabilities].some(
         (value) => value.toLowerCase().includes(term),
       )
     const matchesMethod =
-      selectedMethod.value === '' || supportedMethods.includes(selectedMethod.value)
+      selectedMethod.value === '' || model.methods.includes(selectedMethod.value)
     const matchesVisibility = visibility.value === '' || apiState(model) === visibility.value
     return matchesQuery && matchesMethod && matchesVisibility
   })
@@ -277,7 +276,7 @@ onActivated(fillList)
 onBeforeUnmount(() => listResize?.disconnect())
 
 function hiddenHelp(model: Model): TranslationKey | null {
-  if (modelMethods(model).includes('createDecision')) return 'models.decisionHiddenHelp'
+  if (model.methods.includes('createDecision')) return 'models.decisionHiddenHelp'
   return model.hidden ? 'models.hiddenHelp' : null
 }
 
@@ -653,11 +652,7 @@ function modelSummary(model: Model): string {
             t('models.channels')
           }}</span>
           <div
-            v-if="
-              config &&
-              channelChoices.length > 2 &&
-              modelMethods(detail).includes('generateContent')
-            "
+            v-if="config && channelChoices.length > 2 && detail.methods.includes('generateContent')"
             role="group"
             aria-labelledby="model-channel-label"
             class="flex flex-wrap gap-2"
@@ -709,13 +704,13 @@ function modelSummary(model: Model): string {
           <span class="mb-2 block text-xs text-gray-500">{{ t('models.methods') }}</span>
           <div class="flex flex-wrap gap-2">
             <span
-              v-for="method in modelMethods(detail)"
+              v-for="method in detail.methods"
               :key="method"
               class="rounded border border-blue-900/50 bg-blue-900/20 px-2 py-1 font-mono text-xs text-blue-300"
             >
               {{ method }}
             </span>
-            <span v-if="modelMethods(detail).length === 0" class="text-xs text-gray-500">{{
+            <span v-if="detail.methods.length === 0" class="text-xs text-gray-500">{{
               t('models.noMethodsHelp')
             }}</span>
           </div>

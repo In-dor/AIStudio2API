@@ -149,7 +149,7 @@ AIStudio2API 低内存友好一键构建与部署脚本
 通用选项:
   -t, --image <name:tag>      目标本地镜像名与标签（默认: ${IMAGE}）
   --slim                      构建/拉取 Alpine 精简版镜像（runtime-slim/slim/release-slim）
-  --version <ver>             显式指定版本号（例如 v0.4.1）
+  --version <ver>             显式指定版本号（例如 v0.4.2）
                               - --local / --from-release 自动探测顺序:
                                 --version > git 精确 tag > Dockerfile ARG VERSION > dev
                               - --from-ghcr 未指定时默认拉取 :latest（--slim 为 :slim）；
@@ -210,10 +210,10 @@ GHCR / Release 选项:
      ./scripts/docker-build-lowmem.sh --from-ghcr --deploy
 
   5) 零本地编译：拉取指定版本精简版镜像:
-     ./scripts/docker-build-lowmem.sh --from-ghcr --version v0.4.1 --slim
+     ./scripts/docker-build-lowmem.sh --from-ghcr --version v0.4.2 --slim
 
   6) 零本地编译备选：从 GitHub Release 下载二进制并本地打包:
-     ./scripts/docker-build-lowmem.sh --from-release --version v0.4.1 --deploy
+     ./scripts/docker-build-lowmem.sh --from-release --version v0.4.2 --deploy
 EOF
 }
 
@@ -1112,7 +1112,7 @@ run_release_mode() {
 
     detect_version
     if [[ -z "${RESOLVED_VERSION}" || "${RESOLVED_VERSION}" == "dev" ]]; then
-        die "--from-release 模式需要明确的 Release 版本标签（例如 --version v0.4.1），当前解析结果为 '${RESOLVED_VERSION}'"
+        die "--from-release 模式需要明确的 Release 版本标签（例如 --version v0.4.2），当前解析结果为 '${RESOLVED_VERSION}'"
     fi
 
     local host_arch target_arch
