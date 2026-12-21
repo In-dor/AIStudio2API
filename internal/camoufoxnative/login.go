@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/gorilla/websocket"
 )
 
@@ -27,15 +29,17 @@ const loginEmailExpression = `(() => {
 
 // LoginOptions 配置隔离登录环境，View 非空时以无头模式运行并经管理页登录窗口交互
 type LoginOptions struct {
-	ExecutablePath string
-	Directory      string
-	Locale         string
-	Timezone       string
-	Proxy          string
-	ProxyBypass    string
-	Timeout        time.Duration
-	Log            io.Writer
-	View           *LiveView
+	ExecutablePath   string
+	Directory        string
+	StorageStatePath string
+	CacheDirectory   string
+	Locale           string
+	Timezone         string
+	Proxy            string
+	ProxyBypass      string
+	Timeout          time.Duration
+	Log              io.Writer
+	View             *LiveView
 	// OnLoggedIn 在导出认证状态后、关闭浏览器前保存账户，未配置时直接结束登录
 	OnLoggedIn func(context.Context, LoginResult) error
 	// CheckVerification 核对已保存账户是否需要验证，传入最新导出的 storage state JSON
@@ -77,7 +81,44 @@ type VerifyOptions struct {
 	PollInterval      time.Duration
 }
 
-const defaultVerifyPollInterval = 10 * time.Second
+// BrowseOptions 配置在独立 Camoufox 中交互浏览已有账户的环境与结束控制参数
+type BrowseOptions struct {
+	ExecutablePath   string
+	Directory        string
+	StorageStatePath string
+	CacheDirectory   string
+	StorageStateJSON []byte
+	AuthUser         int
+	StartURL         string
+	Locale           string
+	Timezone         string
+	Proxy            string
+	ProxyBypass      string
+	Timeout          time.Duration
+	Log              io.Writer
+	View             *LiveView
+	// OnReady 在浏览器页面已加载并进入交互浏览状态后调用（可选）
+	OnReady func()
+	// FinishCh 在调用方请求保存并关闭时关闭（兼容无 LiveView 的桌面窗口与 REST 结束接口）
+	FinishCh <-chan struct{}
+}
+
+// BrowseResult 返回交互浏览器保存并关闭时导出的认证状态与观察到的邮箱、Drive 授权状态
+type BrowseResult struct {
+	StorageStateJSON []byte
+	Email            string
+	DriveAccess      string
+	CloseError       string
+	Saved            bool
+}
+
+const (
+	defaultVerifyPollInterval   = 10 * time.Second
+	defaultBrowseTimeout        = 30 * time.Minute
+	browseInitialConnectTimeout = 2 * time.Minute
+	browseViewerIdleTimeout     = 10 * time.Minute
+	browsePollInterval          = 500 * time.Millisecond
+)
 
 type loginSession struct {
 	process    *browserProcess
@@ -85,6 +126,7 @@ type loginSession struct {
 	client     *bidiClient
 	contextID  string
 	stopView   func()
+	cacheLock  *flock.Flock
 }
 
 var ErrNoDisplay = errors.New("当前环境没有图形界面，无法打开 Camoufox 登录窗口：启动服务后在管理页面“添加账户”中选择“浏览器登录”，登录窗口显示在管理页面中")
@@ -258,6 +300,234 @@ func Verify(ctx context.Context, options VerifyOptions) (bool, error) {
 	return pending, verifyErr
 }
 
+// AccountCacheDir 返回 storageStatePath 对应账户目录中的 Camoufox 缓存目录路径，storageStatePath 为空时返回空串
+func AccountCacheDir(storageStatePath string) string {
+	storageStatePath = strings.TrimSpace(storageStatePath)
+	if storageStatePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(storageStatePath), accountCacheDirectoryName)
+}
+
+// Browse 使用账户固定指纹与可选缓存目录打开交互式 Camoufox 浏览器供用户操作；
+// 收到 FinishCh 或 View.FinishCh() 时导出最新 Cookie/localStorage 与观察到的邮箱/Drive 状态并干净退出以回写 profile-state
+func Browse(ctx context.Context, options BrowseOptions) (BrowseResult, error) {
+	if options.View == nil && !HasDisplay() {
+		return BrowseResult{}, ErrNoDisplay
+	}
+	var state storageState
+	if len(options.StorageStateJSON) > 0 {
+		if err := json.Unmarshal(options.StorageStateJSON, &state); err != nil {
+			return BrowseResult{}, fmt.Errorf("解析账户 storage state: %w", err)
+		}
+	}
+	timeout := options.Timeout
+	if timeout <= 0 {
+		timeout = defaultBrowseTimeout
+	}
+	options.View.setStatus(liveViewStarting)
+	browseCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	loginOptions := LoginOptions{
+		ExecutablePath:   options.ExecutablePath,
+		Directory:        options.Directory,
+		StorageStatePath: options.StorageStatePath,
+		CacheDirectory:   options.CacheDirectory,
+		Locale:           options.Locale,
+		Timezone:         options.Timezone,
+		Proxy:            options.Proxy,
+		ProxyBypass:      options.ProxyBypass,
+		Timeout:          timeout,
+		Log:              options.Log,
+		View:             options.View,
+	}
+	startURL := resolveBrowseStartURL(options.StartURL, options.AuthUser)
+	session, err := startLoginSession(browseCtx, loginOptions, state, startURL)
+	if err != nil {
+		if exited := loginBrowserExit(err); exited != nil {
+			return BrowseResult{}, exited
+		}
+		return BrowseResult{}, err
+	}
+	defer func() { _ = session.Close() }()
+
+	origins := make(map[string]storageOrigin, len(state.Origins))
+	for _, origin := range state.Origins {
+		if origin.Origin != "" {
+			origins[origin.Origin] = origin
+		}
+	}
+	options.View.SetBrowsing()
+	if options.OnReady != nil {
+		options.OnReady()
+	}
+
+	browsingStarted := time.Now()
+	var viewFinish <-chan struct{}
+	if options.View != nil {
+		viewFinish = options.View.FinishCh()
+	}
+	ticker := time.NewTicker(browsePollInterval)
+	defer ticker.Stop()
+
+	save := false
+	ticks := 0
+waitLoop:
+	for {
+		select {
+		case <-options.FinishCh:
+			save = true
+			break waitLoop
+		case <-viewFinish:
+			save = true
+			break waitLoop
+		case <-session.client.done:
+			session.client.mu.Lock()
+			failure := session.client.failure
+			session.client.mu.Unlock()
+			var exited *browserExited
+			if errors.As(failure, &exited) && exited.clean {
+				return BrowseResult{Saved: false}, nil
+			}
+			if failure != nil {
+				return BrowseResult{}, fmt.Errorf("远程浏览器意外退出: %w", failure)
+			}
+			return BrowseResult{Saved: false}, nil
+		case <-browseCtx.Done():
+			if ctx.Err() != nil {
+				return BrowseResult{}, ctx.Err()
+			}
+			return BrowseResult{}, errors.New("远程浏览器会话已超时")
+		case <-ticker.C:
+			ticks++
+			if options.View != nil && !options.View.HasViewer() {
+				if !options.View.HasHadViewer() {
+					if time.Since(browsingStarted) >= browseInitialConnectTimeout {
+						return BrowseResult{}, errors.New("远程浏览器等待窗口连接超时")
+					}
+				} else if since := options.View.ViewerDisconnectedSince(); !since.IsZero() && time.Since(since) >= browseViewerIdleTimeout {
+					return BrowseResult{}, errors.New("远程浏览器窗口已断开超过 10 分钟，会话自动关闭")
+				}
+			}
+			if ticks%10 == 0 && (options.View == nil || (options.View.HasViewer() && !options.View.hasDialog())) {
+				target := session.contextID
+				if options.View != nil {
+					if active := options.View.activeContext(); active != "" {
+						target = active
+					}
+				}
+				if target != "" {
+					snapCtx, snapCancel := context.WithTimeout(browseCtx, 2*time.Second)
+					if pageURL, evalErr := session.client.evaluateString(snapCtx, target, "location.href"); evalErr == nil {
+						session.captureOriginForContext(snapCtx, target, pageURL, origins)
+					}
+					snapCancel()
+				}
+			}
+		}
+	}
+
+	if !save {
+		return BrowseResult{Saved: false}, nil
+	}
+
+	options.View.SetSaving()
+	exportCtx, cancelExport := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelExport()
+
+	contexts, treeErr := session.topLevelContexts(exportCtx)
+	if treeErr != nil || len(contexts) == 0 {
+		contexts = map[string]string{session.contextID: ""}
+	}
+	email := ""
+	for ctxID, ctxURL := range contexts {
+		pageCtx, pageCancel := context.WithTimeout(exportCtx, 3*time.Second)
+		pageURL := ctxURL
+		if liveURL, evalErr := session.client.evaluateString(pageCtx, ctxID, "location.href"); evalErr == nil && liveURL != "" {
+			pageURL = liveURL
+		}
+		if pageURL != "" {
+			session.captureOriginForContext(pageCtx, ctxID, pageURL, origins)
+			if email == "" {
+				if parsed, parseErr := url.Parse(pageURL); parseErr == nil && strings.EqualFold(parsed.Hostname(), "aistudio.google.com") {
+					if detected, emailErr := session.client.evaluateString(pageCtx, ctxID, loginEmailExpression); emailErr == nil {
+						email = strings.ToLower(strings.TrimSpace(detected))
+					}
+				}
+			}
+		}
+		pageCancel()
+	}
+
+	exported, err := session.exportStorageState(exportCtx, origins)
+	if err != nil {
+		return BrowseResult{}, err
+	}
+	encoded, err := json.Marshal(exported)
+	if err != nil {
+		return BrowseResult{}, fmt.Errorf("编码 storage state: %w", err)
+	}
+	driveAccess := ""
+	switch int(session.client.accessTokenStatus.Load()) {
+	case http.StatusOK:
+		driveAccess = "granted"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		driveAccess = "denied"
+	}
+	closeErr := session.CloseGraceful()
+	return BrowseResult{
+		StorageStateJSON: encoded,
+		Email:            email,
+		DriveAccess:      driveAccess,
+		CloseError:       errorText(closeErr),
+		Saved:            true,
+	}, nil
+}
+
+func aiStudioPathURL(pathWithQuery string, authUser int) string {
+	if !strings.HasPrefix(pathWithQuery, "/") {
+		pathWithQuery = "/" + pathWithQuery
+	}
+	if authUser > 0 && !strings.HasPrefix(pathWithQuery, "/u/") {
+		return fmt.Sprintf("%s/u/%d%s", aiStudioOrigin, authUser, pathWithQuery)
+	}
+	return aiStudioOrigin + pathWithQuery
+}
+
+// resolveBrowseStartURL 解析交互浏览器的初始地址：支持相对 AI Studio 路径与合法 http/https 地址，无效时回退到新对话页
+func resolveBrowseStartURL(raw string, authUser int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return aiStudioPathURL("/prompts/new_chat", authUser)
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		if strings.HasPrefix(trimmed, "//") || strings.ContainsAny(trimmed, " \t\r\n") {
+			return aiStudioPathURL("/prompts/new_chat", authUser)
+		}
+		candidate := aiStudioPathURL(trimmed, authUser)
+		if parsed, err := url.Parse(candidate); err == nil && parsed.Host != "" {
+			return parsed.String()
+		}
+		return aiStudioPathURL("/prompts/new_chat", authUser)
+	}
+	cleanURL, ok := sanitizeBrowseURL(trimmed)
+	if !ok {
+		return aiStudioPathURL("/prompts/new_chat", authUser)
+	}
+	parsed, err := url.Parse(cleanURL)
+	if err != nil {
+		return aiStudioPathURL("/prompts/new_chat", authUser)
+	}
+	if strings.EqualFold(parsed.Hostname(), "aistudio.google.com") && authUser > 0 && !strings.HasPrefix(parsed.Path, "/u/") {
+		if parsed.Path == "" {
+			parsed.Path = "/"
+		}
+		parsed.Path = fmt.Sprintf("/u/%d%s", authUser, parsed.Path)
+		return parsed.String()
+	}
+	return parsed.String()
+}
+
 func reportVerifyStep(report func(string), step string) {
 	if report != nil {
 		report(step)
@@ -376,31 +646,71 @@ func errorText(err error) string {
 	return err.Error()
 }
 
+// acquireLoginCacheLock 尝试锁定账户缓存目录，后台关闭中的 Worker 占用时最多等待 10 秒；不可用时回退为空目录以保证交互浏览器可打开
+func acquireLoginCacheLock(ctx context.Context, cacheDirectory string, storageStatePath string) (string, *flock.Flock) {
+	cacheDirectory = strings.TrimSpace(cacheDirectory)
+	if cacheDirectory == "" {
+		return "", nil
+	}
+	if err := os.MkdirAll(cacheDirectory, 0o700); err != nil {
+		return "", nil
+	}
+	lock := flock.New(filepath.Join(cacheDirectory, ".lock"))
+	locked, err := lock.TryLock()
+	if err != nil {
+		return "", nil
+	}
+	if locked {
+		cleanStaleProfileStaging(cacheDirectory)
+		removeLegacyCloakProfile(storageStatePath)
+		return cacheDirectory, lock
+	}
+	if _, retiring := retiringCaches.Load(cacheDirectory); retiring {
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ok, waitErr := lock.TryLockContext(waitCtx, cacheLockPoll)
+		cancel()
+		if waitErr == nil && ok {
+			cleanStaleProfileStaging(cacheDirectory)
+			removeLegacyCloakProfile(storageStatePath)
+			return cacheDirectory, lock
+		}
+	}
+	return "", nil
+}
+
 func startLoginSession(ctx context.Context, options LoginOptions, state storageState, startURL string) (*loginSession, error) {
 	if startURL == "" {
 		startURL = aiStudioOrigin + "/prompts/new_chat"
 	}
 	ffVersion := camoufoxFirefoxMajor
-	fingerprintPath := filepath.Join(options.Directory, "storage-state.json")
+	fingerprintPath := strings.TrimSpace(options.StorageStatePath)
+	if fingerprintPath == "" {
+		fingerprintPath = filepath.Join(options.Directory, "storage-state.json")
+	}
 	fingerprint, err := loadAccountCamoufoxConfig(fingerprintPath, ffVersion, options.Locale, options.Timezone)
 	if err != nil {
 		return nil, err
 	}
-	process, endpoint, err := launchBrowser(ctx, Options{
-		ExecutablePath: options.ExecutablePath,
-		Locale:         options.Locale,
-		Timezone:       options.Timezone,
-		Proxy:          options.Proxy,
-		ProxyBypass:    options.ProxyBypass,
-		Headless:       options.View != nil,
-		ReadyTimeout:   options.Timeout,
-		Log:            options.Log,
-		liveView:       options.View != nil,
-	}, fingerprint)
+	cacheDir, cacheLock := acquireLoginCacheLock(ctx, options.CacheDirectory, options.StorageStatePath)
+	launchOptions := Options{
+		ExecutablePath:   options.ExecutablePath,
+		StorageStatePath: options.StorageStatePath,
+		CacheDirectory:   cacheDir,
+		Locale:           options.Locale,
+		Timezone:         options.Timezone,
+		Proxy:            options.Proxy,
+		ProxyBypass:      options.ProxyBypass,
+		Headless:         options.View != nil,
+		ReadyTimeout:     options.Timeout,
+		Log:              options.Log,
+		liveView:         options.View != nil,
+	}
+	process, endpoint, err := launchBrowser(ctx, launchOptions, fingerprint)
 	if err != nil {
+		_ = releaseAccountCache(cacheLock)
 		return nil, err
 	}
-	session := &loginSession{process: process}
+	session := &loginSession{process: process, cacheLock: cacheLock}
 	failed := true
 	defer func() {
 		if failed {
@@ -445,8 +755,7 @@ func startLoginSession(ctx context.Context, options LoginOptions, state storageS
 		}
 	}
 	if _, err := session.client.command(ctx, "session.subscribe", map[string]any{
-		"events":   []string{"network.responseCompleted"},
-		"contexts": []string{session.contextID},
+		"events": []string{"network.responseCompleted"},
 	}); err != nil {
 		return nil, err
 	}
@@ -514,12 +823,16 @@ func loginBrowserExit(err error) error {
 }
 
 func (session *loginSession) captureCurrentOrigin(ctx context.Context, pageURL string, origins map[string]storageOrigin) {
+	session.captureOriginForContext(ctx, session.contextID, pageURL, origins)
+}
+
+func (session *loginSession) captureOriginForContext(ctx context.Context, contextID string, pageURL string, origins map[string]storageOrigin) {
 	parsed, err := url.Parse(pageURL)
 	if err != nil || parsed.Scheme != "https" || !isGoogleHost(parsed.Hostname()) {
 		return
 	}
 	expression := `JSON.stringify(Object.keys(localStorage).sort().map(name => ({name, value: localStorage.getItem(name)})))`
-	encoded, err := session.client.evaluateString(ctx, session.contextID, expression)
+	encoded, err := session.client.evaluateString(ctx, contextID, expression)
 	if err != nil {
 		return
 	}
@@ -604,22 +917,57 @@ func decodeStorageCookie(value map[string]any) (storageCookie, bool) {
 }
 
 func (session *loginSession) Close() error {
+	return session.closeSession(false)
+}
+
+// CloseGraceful 通过 browser.close 等待浏览器干净退出并标记 cleanShutdown，以便回写 camoufox-cache/profile-state
+func (session *loginSession) CloseGraceful() error {
+	return session.closeSession(true)
+}
+
+func (session *loginSession) closeSession(graceful bool) error {
 	if session == nil {
 		return nil
 	}
 	if session.stopView != nil {
 		session.stopView()
+		session.stopView = nil
 	}
+	exitedCleanly := false
 	if session.client != nil && session.connection != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = session.client.command(closeCtx, "session.end", map[string]any{})
-		cancel()
+		if graceful {
+			graceCtx, cancelGrace := context.WithTimeout(context.Background(), gracefulBrowserExitTimeout)
+			_, _ = session.client.command(graceCtx, "browser.close", map[string]any{})
+			if session.process != nil {
+				select {
+				case <-session.process.done:
+					exitedCleanly = true
+				case <-graceCtx.Done():
+				}
+			}
+			cancelGrace()
+		}
+		if !exitedCleanly {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = session.client.command(closeCtx, "session.end", map[string]any{})
+			cancel()
+		}
 		_ = session.connection.Close()
+		session.connection = nil
+		session.client = nil
 	}
-	if session.process == nil {
-		return nil
+	if exitedCleanly && session.process != nil {
+		session.process.markCleanShutdown()
 	}
-	return session.process.Close()
+	var closeErr error
+	if session.process != nil {
+		closeErr = session.process.Close()
+	}
+	if session.cacheLock != nil && (session.process == nil || session.process.terminated()) {
+		closeErr = errors.Join(closeErr, releaseAccountCache(session.cacheLock))
+		session.cacheLock = nil
+	}
+	return closeErr
 }
 
 func isGoogleHost(host string) bool {

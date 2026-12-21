@@ -1298,6 +1298,164 @@ func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, 
 	return current, nil
 }
 
+// Browse 等 Camoufox 就绪后以账户独立指纹打开交互远程浏览器
+func (driver camoufoxLoginDriver) Browse(ctx context.Context, request aistudio.BrowserSessionOptions) (aistudio.BrowserSessionResult, error) {
+	proxy := ""
+	if driver.proxy != nil {
+		proxy = driver.proxy()
+	}
+	path, err := camoufoxnative.Prepare(ctx, proxy)
+	if err != nil {
+		return aistudio.BrowserSessionResult{}, err
+	}
+	login, err := aistudio.NewNativeLoginDriver(path)
+	if err != nil {
+		return aistudio.BrowserSessionResult{}, err
+	}
+	return login.Browse(ctx, request)
+}
+
+// OpenAccountBrowser 独占账户租约并停掉已有 Worker，使用账户独立指纹与缓存目录打开远程交互浏览器；
+// 用户点击保存并关闭后校验邮箱一致、安全合并 Cookie/localStorage、清理 Drive 缓存并在服务运行中刷新账户状态
+func (admin *runtimeAdmin) OpenAccountBrowser(ctx context.Context, accountID string, startURL string, view *camoufoxnative.LiveView) (_ api.AdminAccount, err error) {
+	account, err := admin.pool.Account(accountID)
+	if err != nil {
+		return api.AdminAccount{}, accountOperationError(err)
+	}
+	browser, ok := admin.login.(aistudio.AccountBrowseDriver)
+	if !ok {
+		return api.AdminAccount{}, fmt.Errorf("当前登录驱动不支持打开远程浏览器")
+	}
+	startedAt := time.Now()
+	label := account.Config.Label
+	defer func() {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			admin.requests.logStage(label, "ERROR", api.LogStage{Name: "远程浏览器", State: "failed"}, "远程浏览器失败", "duration", time.Since(startedAt), "error", err)
+		}
+	}()
+	lease, err := admin.acquireAccount(ctx, account.ID)
+	if err != nil {
+		return api.AdminAccount{}, accountOperationError(err)
+	}
+	leaseReleased := false
+	releaseLease := func() error {
+		if leaseReleased {
+			return nil
+		}
+		leaseReleased = true
+		return lease.Release()
+	}
+	defer func() {
+		if releaseErr := releaseLease(); releaseErr != nil && err == nil {
+			err = releaseErr
+		}
+	}()
+	if admin.workers != nil {
+		if resetErr := admin.workers.Reset(account.ID); resetErr != nil {
+			return api.AdminAccount{}, resetErr
+		}
+	}
+	state, loadErr := lease.CachedStorageState()
+	if loadErr != nil {
+		state = account.StorageState
+	}
+	isCamoufoxBackend := admin.config.WAABackend == config.WAABackendCamoufox
+	cacheDir := ""
+	if isCamoufoxBackend {
+		cacheDir = camoufoxnative.AccountCacheDir(account.StoragePath)
+	}
+	admin.requests.logStage(label, "INFO", api.LogStage{Name: "远程浏览器", Step: 1, Steps: 3}, "等待远程浏览器操作")
+	api.ReportTaskStep(ctx, api.TaskStepBrowse)
+	result, browseErr := browser.Browse(ctx, aistudio.BrowserSessionOptions{
+		Directory:        account.Directory,
+		StorageStatePath: account.StoragePath,
+		CacheDirectory:   cacheDir,
+		StorageState:     state,
+		AuthUser:         account.Config.AuthUser,
+		StartURL:         startURL,
+		Proxy:            account.EffectiveProxy(admin.currentGlobalProxy()),
+		Locale:           account.Config.Locale,
+		Timezone:         account.Config.Timezone,
+		View:             view,
+		FinishCh:         api.TaskFinishChannel(ctx),
+	})
+	if browseErr != nil {
+		return api.AdminAccount{}, browseErr
+	}
+	if result.CloseError != "" {
+		admin.requests.logStage(label, "WARN", api.LogStage{Name: "远程浏览器"}, "关闭 Camoufox 失败", "error", result.CloseError)
+	}
+	if !result.Saved {
+		if releaseErr := releaseLease(); releaseErr != nil {
+			return api.AdminAccount{}, releaseErr
+		}
+		target, done := admin.accountCommit()
+		current, accErr := target.account(account.ID)
+		done()
+		if accErr != nil {
+			return api.AdminAccount{}, accErr
+		}
+		admin.requests.logStage(label, "INFO", api.LogStage{Name: "远程浏览器", State: "completed"}, "远程浏览器已关闭", "duration", time.Since(startedAt))
+		return current, nil
+	}
+	if detected := strings.TrimSpace(result.Email); detected != "" && !strings.EqualFold(detected, account.ID) {
+		return api.AdminAccount{}, &adminOperationError{
+			status:  http.StatusConflict,
+			code:    "account_mismatch",
+			message: fmt.Sprintf("浏览器中登录的账号是 %s，与当前账户 %s 不一致，已放弃保存", detected, account.ID),
+		}
+	}
+	admin.requests.logStage(label, "INFO", api.LogStage{Name: "远程浏览器", Step: 2, Steps: 3}, "保存浏览器状态")
+	api.ReportTaskStep(ctx, api.TaskStepSaving)
+	updated, applyErr := lease.ApplyBrowserSession(result.StorageState)
+	if applyErr != nil {
+		return api.AdminAccount{}, applyErr
+	}
+	if !updated {
+		admin.requests.logStage(label, "WARN", api.LogStage{Name: "远程浏览器"}, "导出状态缺少有效签名 Cookie，已保留原认证凭证")
+	}
+	if !isCamoufoxBackend && updated {
+		if resetErr := aistudio.ResetPageStorage(account.StoragePath); resetErr != nil {
+			admin.requests.logStage(label, "WARN", api.LogStage{Name: "远程浏览器"}, "清理 SpiderMonkey 本地存储缓存失败", "error", resetErr)
+		}
+	}
+	if releaseErr := releaseLease(); releaseErr != nil {
+		return api.AdminAccount{}, releaseErr
+	}
+	target, done := admin.accountCommit()
+	defer done()
+	if target.service != nil {
+		target.service.InvalidateDriveCache(account.ID)
+	}
+	if result.DriveAccess == aistudio.DriveGranted {
+		target.pool.RecordDriveAccess(account.ID, aistudio.DriveGranted)
+	}
+	statusBefore, hasStatus := target.pool.AdminAccountStatus(account.ID)
+	if updated && hasStatus && statusBefore.State == aistudio.AccountAuthRequired {
+		if clearErr := target.pool.ClearAccountState(account.ID); clearErr != nil {
+			admin.requests.logStage(label, "WARN", api.LogStage{Name: "远程浏览器"}, "清除账户认证状态失败", "error", clearErr)
+		}
+	}
+	if target.service != nil && target.service.State() == "RUNNING" && hasStatus && statusBefore.Enabled {
+		admin.requests.logStage(label, "INFO", api.LogStage{Name: "远程浏览器", Step: 3, Steps: 3}, "刷新账户状态")
+		api.ReportTaskStep(ctx, api.TaskStepChecking)
+		view.SetChecking()
+		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		_, refreshErr := target.service.refreshAccountState(refreshCtx, account.ID, true)
+		cancelRefresh()
+		if refreshErr != nil {
+			admin.requests.logStage(label, "WARN", api.LogStage{Name: "远程浏览器"}, "保存后刷新账户状态失败", "error", refreshErr)
+		}
+	}
+	target.publishRuntimeSnapshot(target.lifecycle)
+	current, accErr := target.account(account.ID)
+	if accErr != nil {
+		return api.AdminAccount{}, accErr
+	}
+	admin.requests.logStage(label, "INFO", api.LogStage{Name: "远程浏览器", State: "completed"}, "远程浏览器已保存并关闭", "duration", time.Since(startedAt))
+	return current, nil
+}
+
 func reportAccountVerifyStep(ctx context.Context, step string) {
 	switch step {
 	case "verifying":
@@ -1775,6 +1933,7 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		TransitionStep: string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
 		VerificationRequired: status.VerificationRequired,
 		DeviceBoundSession:   status.DeviceBoundSession && !hasRenewal,
+		Drive:                status.Drive,
 		MigratedModels:       status.MigratedModels,
 		CallableModels:       append([]string{}, status.CallableModels...),
 	}

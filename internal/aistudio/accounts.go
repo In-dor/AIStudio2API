@@ -443,6 +443,8 @@ type AccountStatus struct {
 	VerificationRequired bool `json:"verification_required,omitempty"`
 	// DeviceBoundSession 表示账户会话带 __Secure-1PSIDRTS 且缺少本地续签材料，约 2 小时内失效
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// Drive 是账户最近一次页面载入或上传得知的 Google Drive 授权状态（"granted"、"denied" 或空串表示未知）
+	Drive string `json:"drive,omitempty"`
 	// MigratedModels 是账户目录中被迁移到任务接口（ListModels field 79 为后台任务与模型目标）的模型 ID
 	MigratedModels []string `json:"-"`
 	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，只有 AdminStatus 填写
@@ -2441,6 +2443,147 @@ func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 	return nil
 }
 
+// ApplyBrowserSession 将交互浏览器导出的 Cookie 与站点 localStorage 安全合并回账户 storage-state.json：
+// 保留原文件的 extra 扩展字段（含 Chrome OAuth 与 DBSC 材料）、保留未出现在导出中的分区 Cookie 并按 origin 合并 localStorage；
+// 若导出状态缺少有效 AI Studio 签名 Cookie，不覆写现有凭证并返回 (false, nil)
+func (l *AccountLease) ApplyBrowserSession(exported StorageState) (bool, error) {
+	l.operation.Lock()
+	defer l.operation.Unlock()
+	if l.released {
+		return false, fmt.Errorf("账户租约已释放")
+	}
+	l.account.storageMu.Lock()
+	defer l.account.storageMu.Unlock()
+	l.pool.mu.Lock()
+	stale := l.pool.byID[l.account.ID] != l.account || l.authGeneration != l.account.authGeneration
+	l.pool.mu.Unlock()
+	if stale {
+		return false, nil
+	}
+	if _, authErr := NewSigner().Authorization(exported); authErr != nil {
+		return false, nil
+	}
+	state, err := LoadStorageState(l.account.StoragePath)
+	if err != nil {
+		return false, err
+	}
+	hadBound := state.HasBoundSessionCookie()
+	state.Cookies = mergeBrowserCookies(state.Cookies, exported.Cookies)
+	state.Origins = mergeStorageOrigins(state.Origins, exported.Origins)
+	if hadBound || state.HasBoundSessionCookie() {
+		state.MarkDeviceBound()
+	}
+	if err := WriteStorageState(l.account.StoragePath, state); err != nil {
+		return false, err
+	}
+	writtenInfo, _ := os.Stat(l.account.StoragePath)
+	l.pool.mu.Lock()
+	l.account.StorageState = state
+	l.account.storageStatInfo = writtenInfo
+	l.account.authGeneration++
+	l.authGeneration = l.account.authGeneration
+	l.account.authCheckedAt = time.Time{}
+	l.pool.notifyLocked()
+	l.pool.mu.Unlock()
+	return true, nil
+}
+
+type browserCookieKey struct {
+	name, domain, path, partition string
+}
+
+func mergeBrowserCookies(existing, exported []StateCookie) []StateCookie {
+	merged := make([]StateCookie, 0, len(exported)+len(existing))
+	seen := make(map[browserCookieKey]struct{}, len(exported))
+	for _, c := range exported {
+		key := browserCookieKey{c.Name, c.Domain, c.Path, c.PartitionKey}
+		seen[key] = struct{}{}
+		merged = append(merged, c)
+	}
+	for _, c := range existing {
+		if c.PartitionKey == "" {
+			continue
+		}
+		key := browserCookieKey{c.Name, c.Domain, c.Path, c.PartitionKey}
+		if _, exists := seen[key]; !exists {
+			merged = append(merged, c)
+		}
+	}
+	return merged
+}
+
+func mergeStorageOrigins(existing, exported []StorageOrigin) []StorageOrigin {
+	if len(exported) == 0 {
+		return existing
+	}
+	byOrigin := make(map[string]StorageOrigin, len(existing)+len(exported))
+	for _, origin := range existing {
+		if origin.Origin == "" {
+			continue
+		}
+		byOrigin[origin.Origin] = StorageOrigin{
+			Origin:       origin.Origin,
+			LocalStorage: append([]StorageItem(nil), origin.LocalStorage...),
+		}
+	}
+	for _, origin := range exported {
+		if origin.Origin == "" {
+			continue
+		}
+		byOrigin[origin.Origin] = StorageOrigin{
+			Origin:       origin.Origin,
+			LocalStorage: append([]StorageItem(nil), origin.LocalStorage...),
+		}
+	}
+	merged := make([]StorageOrigin, 0, len(byOrigin))
+	for _, origin := range byOrigin {
+		merged = append(merged, origin)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		return merged[i].Origin < merged[j].Origin
+	})
+	return merged
+}
+
+// ResetPageStorage 清空并删除账户目录中 SpiderMonkey 持久化的 localStorage 缓存文件，使下次页面载入重新从 storage-state.json 读取
+func ResetPageStorage(storageStatePath string) error {
+	storageStatePath = strings.TrimSpace(storageStatePath)
+	if storageStatePath == "" {
+		return nil
+	}
+	target := filepath.Clean(filepath.Join(filepath.Dir(storageStatePath), pageStorageFile))
+	pageStorageRegistryMu.Lock()
+	existing := pageStorageRegistry[target]
+	delete(pageStorageRegistry, target)
+	pageStorageRegistryMu.Unlock()
+	if existing != nil {
+		existing.flush()
+	}
+	err := os.Remove(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// RecordDriveAccess 将交互浏览器或运行态观察到的账户 Drive 授权状态（DriveGranted 或 DriveDenied）记入运行态并按需落盘
+func (p *AccountPool) RecordDriveAccess(accountID string, access DriveAccess) {
+	if p == nil || access == "" {
+		return
+	}
+	p.mu.Lock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	p.mu.Unlock()
+	if account == nil {
+		return
+	}
+	if access == DriveGranted {
+		p.recordDriveUpload(account)
+		return
+	}
+	p.recordDriveAccess(account, access)
+}
+
 // BindVideoOperation 保存视频任务账户与公开对象元数据
 func (l *AccountLease) BindVideoOperation(
 	ctx context.Context,
@@ -3796,6 +3939,7 @@ func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus
 			HiddenModels:         len(account.hiddenModels),
 			VerificationRequired: state == AccountRestricted && verificationRestriction(account.runtime.Restricted),
 			DeviceBoundSession:   account.deviceBoundLocked(),
+			Drive:                string(account.runtime.Drive),
 			MigratedModels:       migrated,
 			CallableModels:       callable[account.ID],
 		}

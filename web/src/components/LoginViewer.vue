@@ -1,8 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuPortal,
+  DropdownMenuRoot,
+  DropdownMenuTrigger,
+} from 'reka-ui'
 import { api } from '@/api'
 import { useDownloadProgress } from '@/camoufox'
-import { useI18n } from '@/i18n'
+import { useI18n, type TranslationKey } from '@/i18n'
 import type { PreparationStatus } from '@/types'
 import CamoufoxProgressBar from './CamoufoxProgressBar.vue'
 import UiIcon from './UiIcon.vue'
@@ -16,6 +23,13 @@ interface ViewerFrame {
   height: number
 }
 
+// ViewerTab 是远程浏览器中打开的一个标签页或弹窗
+interface ViewerTab {
+  context: string
+  url: string
+  title: string
+}
+
 // ViewerDialog 是页面打开且等待用户处理的 alert、confirm 或 prompt
 interface ViewerDialog {
   kind: string
@@ -26,15 +40,18 @@ interface ViewerDialog {
 type ViewerMessage =
   | { type: 'status'; status: string; error?: string }
   | { type: 'dialog'; dialog: ViewerDialog | null }
+  | { type: 'tabs'; active: string; tabs: ViewerTab[] }
   | (ViewerFrame & { type: 'frame' })
 
 const props = defineProps<{
   view: string
   error: string
   camoufox: PreparationStatus | undefined
-  mode?: 'login' | 'verify'
+  mode?: 'login' | 'verify' | 'browse'
+  accountLabel?: string
+  finishing?: boolean
 }>()
-const emit = defineEmits<{ unavailable: []; cancel: []; hide: []; close: [] }>()
+const emit = defineEmits<{ unavailable: []; cancel: []; hide: []; close: []; finish: [] }>()
 const { t, logText } = useI18n()
 const { percent: camoufoxPercent, sizeText: camoufoxSize } = useDownloadProgress(
   () => props.camoufox,
@@ -47,17 +64,45 @@ const status = ref('')
 const checkError = ref('')
 const showCheckDetail = ref(false)
 const frame = ref<ViewerFrame | null>(null)
+const tabs = ref<ViewerTab[]>([])
+const activeTab = ref('')
 const dialog = ref<ViewerDialog | null>(null)
 const dialogText = ref('')
 const reconnecting = ref(false)
 const focused = ref(false)
 const actualSize = ref(false)
+const address = ref('')
+const editingAddress = ref(false)
 const stage = ref<HTMLDivElement>()
 const canvas = ref<HTMLCanvasElement>()
 const sink = ref<HTMLTextAreaElement>()
+const addressInput = ref<HTMLInputElement>()
 const dialogInput = ref<HTMLInputElement>()
 const dialogConfirm = ref<HTMLButtonElement>()
 const stageSize = ref({ width: 0, height: 0 })
+
+const browseShortcuts: { label: TranslationKey; url: string; caption: string }[] = [
+  {
+    label: 'accounts.liveShortcutStudio',
+    url: 'https://aistudio.google.com/prompts/new_chat',
+    caption: 'aistudio.google.com/prompts/new_chat',
+  },
+  {
+    label: 'accounts.liveShortcutDrive',
+    url: 'https://aistudio.google.com/library',
+    caption: 'aistudio.google.com/library',
+  },
+  {
+    label: 'accounts.liveShortcutVerify',
+    url: 'https://aistudio.google.com/verify-account',
+    caption: 'aistudio.google.com/verify-account',
+  },
+  {
+    label: 'accounts.liveShortcutGoogleAccount',
+    url: 'https://myaccount.google.com',
+    caption: 'myaccount.google.com',
+  },
+]
 
 let socket: WebSocket | null = null
 let opened = false
@@ -83,38 +128,79 @@ let touch: {
   scrolling: boolean
 } | null = null
 
+function parseURL(raw: string): URL | null {
+  try {
+    return new URL(raw)
+  } catch {
+    return null
+  }
+}
+
 // preparing 表示登录浏览器在等 Camoufox 下载或解压，服务端还没有开始启动浏览器
 const preparing = computed(() => status.value === '' && props.camoufox?.preparing === true)
 const visible = computed(() => status.value !== '' || props.error !== '' || preparing.value)
-const pageURL = computed(() => (frame.value === null ? null : new URL(frame.value.url)))
+const isBrowse = computed(() => props.mode === 'browse')
+const saving = computed(
+  () => props.finishing === true || status.value === 'saving' || status.value === 'checking',
+)
+const navDisabled = computed(() => props.error !== '' || saving.value || frame.value === null)
+const currentTabContext = computed(() => activeTab.value || frame.value?.context || '')
+const pageURL = computed(() => (frame.value === null ? null : parseURL(frame.value.url)))
 const host = computed(() => pageURL.value?.hostname ?? '')
 const secure = computed(() => pageURL.value?.protocol === 'https:')
 const busy = computed(
   () =>
     props.error === '' &&
     (preparing.value ||
+      props.finishing === true ||
       status.value === 'starting' ||
       status.value === 'saving' ||
       status.value === 'checking'),
 )
 const failedTitle = computed(() =>
-  t(props.mode === 'verify' ? 'accounts.liveVerifyFailed' : 'accounts.liveFailed'),
+  t(
+    props.mode === 'verify'
+      ? 'accounts.liveVerifyFailed'
+      : props.mode === 'browse'
+        ? 'accounts.liveBrowseFailed'
+        : 'accounts.liveFailed',
+  ),
 )
 const dialogTitle = computed(() =>
   t(
-    props.mode === 'verify' || status.value === 'verifying'
-      ? 'accounts.verifyAccount'
-      : 'accounts.browserLogin',
+    props.mode === 'browse'
+      ? 'accounts.remoteBrowser'
+      : props.mode === 'verify' || status.value === 'verifying'
+        ? 'accounts.verifyAccount'
+        : 'accounts.browserLogin',
   ),
 )
 const statusText = computed(() => {
   if (props.error !== '') return failedTitle.value
   if (preparing.value || status.value === 'starting') return t('accounts.liveStarting')
-  if (status.value === 'saving') return t('accounts.liveSaving')
+  if (props.finishing === true || status.value === 'saving') return t('accounts.liveSaving')
   if (status.value === 'checking') return t('accounts.liveChecking')
+  if (status.value === 'browsing' || props.mode === 'browse') return t('accounts.liveBrowsing')
   if (status.value === 'verifying' || props.mode === 'verify') return t('accounts.liveVerifying')
   return t('accounts.liveWaiting')
 })
+
+watch(
+  () => frame.value?.url ?? '',
+  (url) => {
+    if (!editingAddress.value) address.value = url
+  },
+  { immediate: true },
+)
+
+function tabLabel(tab: ViewerTab): string {
+  const title = tab.title.trim()
+  if (title !== '') return title
+  const parsed = parseURL(tab.url)
+  if (parsed?.hostname) return parsed.hostname
+  if (tab.url && tab.url !== 'about:blank') return tab.url
+  return t('accounts.liveNewTab')
+}
 const fitScale = computed(() => {
   if (frame.value === null || stageSize.value.width === 0) return 1
   return Math.min(
@@ -170,6 +256,9 @@ function receive(message: ViewerMessage): void {
     dialogText.value = message.dialog?.value ?? ''
     if (dialog.value !== null)
       void nextTick(() => (dialogInput.value ?? dialogConfirm.value)?.focus())
+  } else if (message.type === 'tabs') {
+    tabs.value = message.tabs
+    activeTab.value = message.active
   } else {
     pendingFrame = message
   }
@@ -193,7 +282,7 @@ async function draw(blob: Blob): Promise<void> {
   frame.value = meta
   if (first) {
     await nextTick()
-    focusSink()
+    if (!editingAddress.value) focusSink()
   }
 }
 
@@ -203,6 +292,84 @@ function send(message: Record<string, unknown>): void {
 
 function sendInput(message: Record<string, unknown>): void {
   if (frame.value !== null) send({ ...message, context: frame.value.context })
+}
+
+function activeContext(): string | undefined {
+  const ctx = currentTabContext.value
+  return ctx !== '' ? ctx : undefined
+}
+
+function navigate(url: string): void {
+  const context = activeContext()
+  address.value = url
+  send(context ? { type: 'navigate', context, url } : { type: 'navigate', url })
+  if (frame.value !== null) focusSink()
+}
+
+function historyAction(action: 'back' | 'forward' | 'reload'): void {
+  const context = activeContext()
+  send(context ? { type: 'history', context, action } : { type: 'history', action })
+  if (frame.value !== null) focusSink()
+}
+
+function selectTab(context: string): void {
+  activeTab.value = context
+  send({ type: 'tab', action: 'select', context })
+  if (frame.value !== null) focusSink()
+}
+
+function closeTab(context: string): void {
+  if (tabs.value.length <= 1) return
+  send({ type: 'tab', action: 'close', context })
+  if (frame.value !== null) focusSink()
+}
+
+function finishBrowse(): void {
+  if (busy.value || props.error !== '') return
+  send({ type: 'finish' })
+  emit('finish')
+}
+
+function beginAddressEdit(event: FocusEvent): void {
+  editingAddress.value = true
+  const input = event.target as HTMLInputElement
+  requestAnimationFrame(() => {
+    if (document.activeElement === input) input.select()
+  })
+}
+
+function endAddressEdit(): void {
+  editingAddress.value = false
+  address.value = frame.value?.url ?? ''
+}
+
+function cancelAddressEdit(): void {
+  editingAddress.value = false
+  address.value = frame.value?.url ?? ''
+  addressInput.value?.blur()
+  if (frame.value !== null) focusSink()
+}
+
+function normalizeAddress(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  if (/^[a-z][a-z\d+.-]*:/i.test(trimmed)) return trimmed
+  return `https://${trimmed}`
+}
+
+function submitAddress(): void {
+  const target = normalizeAddress(address.value)
+  if (target === '') return
+  editingAddress.value = false
+  addressInput.value?.blur()
+  navigate(target)
+}
+
+function closeShortcutsAutoFocus(event: Event): void {
+  if (frame.value !== null) {
+    event.preventDefault()
+    focusSink()
+  }
 }
 
 function remotePoint(event: { clientX: number; clientY: number }): { x: number; y: number } {
@@ -221,7 +388,7 @@ function remotePoint(event: { clientX: number; clientY: number }): { x: number; 
 }
 
 function focusSink(): void {
-  sink.value!.focus({ preventScroll: true })
+  sink.value?.focus({ preventScroll: true })
 }
 
 // flushMove 写出等待中的指针移动，每个动画帧最多一次
@@ -418,6 +585,7 @@ onBeforeUnmount(() => {
       :aria-label="dialogTitle"
     >
       <header
+        v-if="!isBrowse"
         class="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-2 sm:gap-3 sm:px-4"
       >
         <div
@@ -464,6 +632,199 @@ onBeforeUnmount(() => {
           {{ error === '' ? t('common.cancel') : t('common.close') }}
         </button>
       </header>
+      <header
+        v-else
+        class="flex min-h-12 shrink-0 flex-wrap items-center gap-1.5 border-b border-line bg-panel px-2 py-1.5 sm:h-12 sm:flex-nowrap sm:gap-2 sm:px-4 sm:py-0"
+      >
+        <span
+          v-if="accountLabel"
+          :title="accountLabel"
+          class="hidden max-w-44 shrink-0 items-center gap-1.5 rounded border border-line bg-raised px-2 py-1 text-xs font-medium text-gray-200 md:inline-flex"
+        >
+          <UiIcon name="globe" :size="13" class="text-blue-400" />
+          <span class="truncate">{{ accountLabel }}</span>
+        </span>
+        <div class="flex shrink-0 items-center gap-0.5">
+          <button
+            v-tooltip="t('accounts.liveBack')"
+            type="button"
+            class="flex size-7 items-center justify-center rounded text-gray-400 transition hover:bg-raised hover:text-white disabled:opacity-40"
+            :aria-label="t('accounts.liveBack')"
+            :disabled="navDisabled"
+            @click="historyAction('back')"
+          >
+            <UiIcon name="arrowLeft" :size="15" />
+          </button>
+          <button
+            v-tooltip="t('accounts.liveForward')"
+            type="button"
+            class="flex size-7 items-center justify-center rounded text-gray-400 transition hover:bg-raised hover:text-white disabled:opacity-40"
+            :aria-label="t('accounts.liveForward')"
+            :disabled="navDisabled"
+            @click="historyAction('forward')"
+          >
+            <UiIcon name="arrowRight" :size="15" />
+          </button>
+          <button
+            v-tooltip="t('accounts.liveReload')"
+            type="button"
+            class="flex size-7 items-center justify-center rounded text-gray-400 transition hover:bg-raised hover:text-white disabled:opacity-40"
+            :aria-label="t('accounts.liveReload')"
+            :disabled="navDisabled"
+            @click="historyAction('reload')"
+          >
+            <UiIcon name="refresh" :size="14" />
+          </button>
+        </div>
+        <form
+          class="flex h-8 min-w-36 flex-1 items-center gap-1.5 rounded-full border border-line bg-canvas px-3 transition focus-within:border-blue-500"
+          @submit.prevent="submitAddress"
+        >
+          <UiIcon v-if="secure && !editingAddress" name="lock" :size="13" class="text-gray-400" />
+          <input
+            ref="addressInput"
+            v-model="address"
+            type="text"
+            inputmode="url"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            class="min-w-0 flex-1 bg-transparent text-xs text-gray-200 placeholder:text-gray-500 focus:outline-none disabled:opacity-50 sm:text-sm"
+            :disabled="navDisabled"
+            :placeholder="t('accounts.liveAddressPlaceholder')"
+            :aria-label="t('accounts.liveAddress')"
+            @focus="beginAddressEdit"
+            @blur="endAddressEdit"
+            @keydown.esc.stop.prevent="cancelAddressEdit"
+          />
+        </form>
+        <DropdownMenuRoot :modal="false">
+          <DropdownMenuTrigger
+            v-tooltip="t('accounts.liveShortcuts')"
+            class="flex h-8 shrink-0 items-center gap-1 rounded border border-line bg-raised px-2 text-xs text-gray-300 transition hover:bg-line hover:text-white disabled:opacity-50"
+            :disabled="navDisabled"
+            :aria-label="t('accounts.liveShortcuts')"
+          >
+            <UiIcon name="compass" :size="14" />
+            <span class="hidden lg:inline">{{ t('accounts.liveShortcuts') }}</span>
+            <UiIcon name="chevronDown" :size="12" />
+          </DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent
+              align="end"
+              :side-offset="6"
+              class="z-[90] w-64 max-w-[calc(100vw-2rem)] rounded-lg border border-line bg-panel p-1 shadow-xl"
+              @close-auto-focus="closeShortcutsAutoFocus"
+            >
+              <DropdownMenuItem
+                v-for="item in browseShortcuts"
+                :key="item.url"
+                class="flex cursor-pointer flex-col rounded-md px-3 py-2 text-left outline-none data-[highlighted]:bg-raised"
+                @select="navigate(item.url)"
+              >
+                <span class="text-sm text-gray-200">{{ t(item.label) }}</span>
+                <span class="truncate text-xs text-gray-500">{{ item.caption }}</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
+        <span class="flex shrink-0 items-center gap-1.5 text-xs text-gray-400" aria-live="polite">
+          <UiIcon v-if="busy" name="spinner" :size="14" />
+          <span
+            v-else
+            class="h-2 w-2 rounded-full"
+            :class="
+              error !== '' ? 'bg-red-500' : checkError !== '' ? 'bg-amber-400' : 'bg-green-500'
+            "
+          ></span>
+          <span class="max-lg:sr-only">{{ statusText }}</span>
+        </span>
+        <button
+          v-if="fitScale < 1"
+          v-tooltip="actualSize ? t('accounts.liveFit') : t('accounts.liveActual')"
+          type="button"
+          class="rounded p-1.5 text-gray-400 transition hover:bg-raised hover:text-white"
+          :aria-label="actualSize ? t('accounts.liveFit') : t('accounts.liveActual')"
+          @click="actualSize = !actualSize"
+        >
+          <UiIcon :name="actualSize ? 'zoomFit' : 'zoomActual'" :size="16" />
+        </button>
+        <button
+          v-if="error === ''"
+          type="button"
+          class="shrink-0 rounded px-2.5 py-1.5 text-sm text-gray-300 transition hover:bg-raised hover:text-white"
+          @click="emit('hide')"
+        >
+          {{ t('accounts.liveHide') }}
+        </button>
+        <button
+          v-if="error === ''"
+          type="button"
+          class="shrink-0 rounded border border-line bg-raised px-2.5 py-1.5 text-sm text-gray-200 transition hover:bg-line disabled:opacity-50"
+          :disabled="saving"
+          @click="emit('cancel')"
+        >
+          {{ t('common.cancel') }}
+        </button>
+        <button
+          v-if="error === ''"
+          type="button"
+          class="inline-flex shrink-0 items-center gap-1.5 rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+          :disabled="busy"
+          :aria-busy="saving"
+          @click="finishBrowse"
+        >
+          <UiIcon v-if="saving" name="spinner" :size="14" />
+          {{ t(saving ? 'accounts.liveSaving' : 'accounts.liveSaveClose') }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="shrink-0 rounded border border-line bg-raised px-3 py-1.5 text-sm text-gray-200 transition hover:bg-line"
+          @click="emit('close')"
+        >
+          {{ t('common.close') }}
+        </button>
+      </header>
+      <div
+        v-if="tabs.length > 1"
+        class="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-panel/80 px-2 py-1 sm:px-4"
+        role="tablist"
+        :aria-label="t('accounts.liveTabs')"
+      >
+        <div
+          v-for="tab in tabs"
+          :key="tab.context"
+          class="flex max-w-56 shrink-0 items-center rounded border text-xs transition"
+          :class="
+            tab.context === currentTabContext
+              ? 'border-blue-500/40 bg-canvas text-white'
+              : 'border-transparent bg-raised/60 text-gray-400 hover:bg-raised hover:text-gray-200'
+          "
+        >
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="tab.context === currentTabContext"
+            :title="tab.title || tab.url"
+            class="min-w-0 flex-1 truncate px-2.5 py-1 text-left disabled:opacity-50"
+            :disabled="saving || error !== ''"
+            @click="selectTab(tab.context)"
+          >
+            {{ tabLabel(tab) }}
+          </button>
+          <button
+            v-tooltip="t('accounts.liveCloseTab')"
+            type="button"
+            class="mr-1 flex size-5 shrink-0 items-center justify-center rounded text-gray-500 transition hover:bg-line hover:text-gray-200 disabled:opacity-50"
+            :aria-label="t('accounts.liveCloseTab')"
+            :disabled="saving || error !== ''"
+            @click="closeTab(tab.context)"
+          >
+            <UiIcon name="close" :size="12" />
+          </button>
+        </div>
+      </div>
       <div
         v-if="checkError !== '' && error === ''"
         class="flex shrink-0 items-start gap-2 border-b border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 sm:px-4"
@@ -490,7 +851,7 @@ onBeforeUnmount(() => {
           :class="focused ? 'outline-2 outline-blue-500/70' : 'outline-1 outline-line'"
           :style="canvasStyle"
           role="img"
-          :aria-label="t('accounts.liveScreen')"
+          :aria-label="t(isBrowse ? 'accounts.liveBrowseScreen' : 'accounts.liveScreen')"
           @pointerdown="pointerDown"
           @pointermove="pointerMove"
           @pointerup="pointerUp"

@@ -336,8 +336,9 @@ const stateTone: Record<DisplayAccountState, string> = {
   unavailable: 'bg-red-400/10 text-red-400',
   disabled: 'bg-gray-500/10 text-gray-500',
 }
-const accountIconClass =
-  'flex size-7 items-center justify-center rounded text-gray-400 transition hover:bg-line disabled:opacity-50'
+const accountIconBaseClass =
+  'flex size-7 items-center justify-center rounded transition disabled:opacity-50'
+const accountIconClass = `${accountIconBaseClass} text-gray-400 hover:bg-line`
 const reasonClass =
   'shrink-0 text-xs text-gray-400 underline underline-offset-2 transition hover:text-gray-200'
 const transitionTitles: Record<NonNullable<Account['transition']>, TranslationKey> = {
@@ -834,6 +835,7 @@ const taskTitles: Record<AccountTask['kind'], TranslationKey> = {
   login: 'accounts.browserLogin',
   relogin: 'common.relogin',
   verify: 'accounts.verifyAccount',
+  browse: 'accounts.remoteBrowser',
   chrome: 'accounts.importChrome',
   cookies: 'accounts.pasteCookie',
   browser: 'accounts.readBrowser',
@@ -855,6 +857,7 @@ const taskSteps: Record<NonNullable<AccountTaskItem['step']>, TranslationKey> = 
   saving: 'accounts.taskSaving',
   verifying: 'accounts.refreshVerifying',
   verify: 'accounts.liveVerifying',
+  browse: 'accounts.liveBrowsing',
 }
 
 function taskStep(item: AccountTaskItem): string {
@@ -917,6 +920,15 @@ const downloadingVerifications = computed(
     ),
 )
 
+const downloadingBrowsers = computed(
+  () =>
+    new Set(
+      props.tasks
+        .filter((task) => task.kind === 'browse' && waitsForCamoufox(task, props.camoufox))
+        .map((task) => task.items[0]!.label),
+    ),
+)
+
 const reloggingAccounts = computed(
   () =>
     new Set(
@@ -935,6 +947,35 @@ const verifyingAccounts = computed(
     ),
 )
 
+const browsingAccounts = computed(
+  () =>
+    new Set(
+      props.tasks
+        .filter((task) => task.kind === 'browse' && task.state === 'running')
+        .map((task) => task.items[0]!.label),
+    ),
+)
+
+const busyTaskAccounts = computed(
+  () =>
+    new Set(
+      props.tasks
+        .filter((task) => task.kind !== 'browse' && task.state === 'running')
+        .flatMap((task) =>
+          task.items
+            .filter((item) => item.state === 'pending' || item.state === 'running')
+            .map((item) => item.label),
+        ),
+    ),
+)
+
+function activeBrowseTask(accountID: string): AccountTask | undefined {
+  return props.tasks.find(
+    (task) =>
+      task.kind === 'browse' && task.state === 'running' && task.items[0]?.label === accountID,
+  )
+}
+
 // 任务结束后刷新账户、模型与服务状态
 watch(
   () => props.tasks.filter((task) => task.state !== 'running').map((task) => task.id),
@@ -944,11 +985,25 @@ watch(
 )
 
 const viewerTaskID = ref('')
+const finishingViewerTask = ref(false)
 const viewerTask = computed(() => props.tasks.find((task) => task.id === viewerTaskID.value))
+const viewerAccountLabel = computed(() => {
+  const itemLabel = viewerTask.value?.items[0]?.label ?? ''
+  if (itemLabel === '') return ''
+  return props.accounts.find((account) => account.id === itemLabel)?.label ?? itemLabel
+})
 
 // 登录窗口显示的任务被关闭或登录完成时关闭登录窗口，登录失败时窗口显示原因
 watch(viewerTask, (task) => {
-  if (task === undefined || task.state === 'done') viewerTaskID.value = ''
+  if (task === undefined || task.state === 'done') {
+    viewerTaskID.value = ''
+    finishingViewerTask.value = false
+  } else if (task.state === 'failed') {
+    finishingViewerTask.value = false
+  }
+})
+watch(viewerTaskID, () => {
+  finishingViewerTask.value = false
 })
 
 function newViewID(): string {
@@ -964,6 +1019,20 @@ function openViewer(task: AccountTask): void {
 function cancelViewerTask(): void {
   void dismissTask(viewerTask.value!)
   viewerTaskID.value = ''
+}
+
+async function finishViewerTask(): Promise<void> {
+  const task = viewerTask.value
+  if (!task || finishingViewerTask.value) return
+  finishingViewerTask.value = true
+  try {
+    await api.finishAccountTask(task.id)
+  } catch (error) {
+    if (viewerTask.value?.id === task.id && viewerTask.value.state === 'running') {
+      finishingViewerTask.value = false
+      actionError(error)
+    }
+  }
 }
 
 function viewerUnavailable(): void {
@@ -1460,6 +1529,47 @@ function verifyAccount(account: Account): Promise<void> {
   })
 }
 
+const driveLibraryURL = 'https://aistudio.google.com/library'
+
+function browserActionDisabled(account: Account): boolean {
+  if (browsingAccounts.value.has(account.id)) return pendingAction.value !== ''
+  return (
+    pendingAction.value !== '' ||
+    refreshing.value.has(account.id) ||
+    queued.value.has(account.id) ||
+    reloggingAccounts.value.has(account.id) ||
+    verifyingAccounts.value.has(account.id) ||
+    busyTaskAccounts.value.has(account.id) ||
+    account.transition !== undefined
+  )
+}
+
+function driveBadgeDisabled(account: Account): boolean {
+  return (
+    pendingAction.value !== '' ||
+    account.state === 'busy' ||
+    account.transition !== undefined ||
+    refreshing.value.has(account.id) ||
+    queued.value.has(account.id) ||
+    reloggingAccounts.value.has(account.id) ||
+    verifyingAccounts.value.has(account.id) ||
+    browsingAccounts.value.has(account.id) ||
+    busyTaskAccounts.value.has(account.id)
+  )
+}
+
+// openAccountBrowser 为账户启动远程浏览器会话；已有进行中的远程浏览器任务时直接重新打开窗口
+function openAccountBrowser(account: Account, startURL?: string): Promise<void> {
+  const existing = activeBrowseTask(account.id)
+  if (existing) {
+    openViewer(existing)
+    return Promise.resolve()
+  }
+  return runAction(`browse:${account.id}`, async () => {
+    openViewer(await api.openAccountBrowser(account.id, newViewID(), startURL))
+  })
+}
+
 function refreshNotice(result: AccountRefresh, previous: Account['state']): string {
   const state = result.account.state
   if (state === 'restricted') {
@@ -1741,9 +1851,11 @@ watch(
                 >
                   {{
                     t(
-                      task.kind === 'verify' || task.items[0]?.step === 'verify'
-                        ? 'accounts.liveShowVerify'
-                        : 'accounts.liveShow',
+                      task.kind === 'browse'
+                        ? 'accounts.liveShowBrowse'
+                        : task.kind === 'verify' || task.items[0]?.step === 'verify'
+                          ? 'accounts.liveShowVerify'
+                          : 'accounts.liveShow',
                     )
                   }}
                 </button>
@@ -2053,6 +2165,36 @@ watch(
                     >{{ accountSummary(account) }}</span
                   >
                   <span
+                    v-if="account.drive === 'granted'"
+                    v-tooltip="t('accounts.driveGrantedHint')"
+                    class="inline-flex shrink-0 items-center gap-1 rounded border border-green-500/35 bg-green-500/10 px-1.5 text-xs text-green-300"
+                  >
+                    <UiIcon name="hardDrive" :size="11" />
+                    {{ t('accounts.driveGranted') }}
+                  </span>
+                  <button
+                    v-else-if="account.drive === 'denied'"
+                    v-tooltip="t('accounts.driveDeniedHint')"
+                    type="button"
+                    class="inline-flex shrink-0 items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-300 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                    :disabled="driveBadgeDisabled(account)"
+                    @click="openAccountBrowser(account, driveLibraryURL)"
+                  >
+                    <UiIcon name="hardDrive" :size="11" />
+                    {{ t('accounts.driveDenied') }}
+                  </button>
+                  <button
+                    v-else-if="account.state !== 'auth_required'"
+                    v-tooltip="t('accounts.driveUncheckedHint')"
+                    type="button"
+                    class="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-raised px-1.5 text-xs text-gray-400 transition hover:border-line-strong hover:text-gray-200 disabled:cursor-not-allowed disabled:opacity-50"
+                    :disabled="driveBadgeDisabled(account)"
+                    @click="openAccountBrowser(account, driveLibraryURL)"
+                  >
+                    <UiIcon name="hardDrive" :size="11" />
+                    {{ t('accounts.driveUnchecked') }}
+                  </button>
+                  <span
                     v-if="account.device_bound_session && account.state !== 'auth_required'"
                     v-tooltip="t('accounts.deviceBoundHint')"
                     class="shrink-0 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 text-xs text-amber-300"
@@ -2066,7 +2208,9 @@ watch(
                 >
                 <template
                   v-if="
-                    downloadingRelogins.has(account.id) || downloadingVerifications.has(account.id)
+                    downloadingRelogins.has(account.id) ||
+                    downloadingVerifications.has(account.id) ||
+                    downloadingBrowsers.has(account.id)
                   "
                 >
                   <span class="mt-1 flex flex-wrap gap-x-2 text-xs text-gray-400"
@@ -2255,6 +2399,7 @@ watch(
                 :disabled="
                   pendingAction !== '' ||
                   reloggingAccounts.has(account.id) ||
+                  browsingAccounts.has(account.id) ||
                   refreshing.has(account.id) ||
                   !account.enabled
                 "
@@ -2272,6 +2417,7 @@ watch(
                 :disabled="
                   pendingAction !== '' ||
                   verifyingAccounts.has(account.id) ||
+                  browsingAccounts.has(account.id) ||
                   refreshing.has(account.id) ||
                   !account.enabled
                 "
@@ -2283,6 +2429,39 @@ watch(
                 {{ t('accounts.verify') }}
               </button>
               <button
+                v-tooltip="
+                  t(
+                    browsingAccounts.has(account.id)
+                      ? 'accounts.liveShowBrowse'
+                      : 'accounts.openBrowser',
+                  )
+                "
+                type="button"
+                :class="
+                  browsingAccounts.has(account.id)
+                    ? [
+                        accountIconBaseClass,
+                        'bg-blue-500/15 text-blue-400 hover:bg-blue-500/25 hover:text-blue-300',
+                      ]
+                    : [accountIconClass, 'hover:text-gray-200']
+                "
+                :disabled="browserActionDisabled(account)"
+                :aria-label="
+                  t(
+                    browsingAccounts.has(account.id)
+                      ? 'accounts.liveShowBrowse'
+                      : 'accounts.openBrowser',
+                  )
+                "
+                :aria-busy="pendingAction === `browse:${account.id}`"
+                @click="openAccountBrowser(account)"
+              >
+                <UiIcon
+                  :name="pendingAction === `browse:${account.id}` ? 'spinner' : 'globe'"
+                  :size="15"
+                />
+              </button>
+              <button
                 v-tooltip="t(queued.has(account.id) ? 'accounts.queued' : 'accounts.refresh')"
                 type="button"
                 :class="[accountIconClass, 'hover:text-gray-200']"
@@ -2291,8 +2470,10 @@ watch(
                   queued.has(account.id) ||
                   pendingAction === `login:${account.id}` ||
                   pendingAction === `verify:${account.id}` ||
+                  pendingAction === `browse:${account.id}` ||
                   reloggingAccounts.has(account.id) ||
                   verifyingAccounts.has(account.id) ||
+                  browsingAccounts.has(account.id) ||
                   !account.enabled ||
                   account.transition !== undefined
                 "
@@ -2369,11 +2550,20 @@ watch(
         v-if="viewerTask?.view"
         :key="viewerTask.view"
         :view="viewerTask.view"
-        :mode="viewerTask.kind === 'verify' ? 'verify' : 'login'"
+        :mode="
+          viewerTask.kind === 'browse'
+            ? 'browse'
+            : viewerTask.kind === 'verify'
+              ? 'verify'
+              : 'login'
+        "
+        :account-label="viewerAccountLabel"
+        :finishing="finishingViewerTask"
         :error="viewerTask.state === 'failed' ? taskError(viewerTask.items[0]!) : ''"
         :camoufox="camoufox"
         @unavailable="viewerUnavailable"
         @cancel="cancelViewerTask"
+        @finish="finishViewerTask"
         @hide="viewerTaskID = ''"
         @close="viewerTaskID = ''"
       />

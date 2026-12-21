@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
@@ -49,6 +50,7 @@ type generationAdmin interface {
 	DeleteAccount(context.Context, string) error
 	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
 	VerifyAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
+	OpenAccountBrowser(context.Context, string, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
 	RefreshAccount(context.Context, string) (api.AdminAccountRefresh, error)
 	StartService(context.Context) (api.AdminStatus, error)
 	StopService(context.Context) (api.AdminStatus, error)
@@ -103,6 +105,9 @@ func (overrides dataConfigOverrides) Apply(cfg *config.Config) {
 	}
 }
 
+// maxInteractiveBrowsers 限制进程内同时打开的交互远程浏览器数量，避免多实例耗尽主机内存
+const maxInteractiveBrowsers = 2
+
 // runtimeManager 在固定管理监听器内管理可整体替换的生成服务（见 docs/development.md「2. 目录、组件和运行依赖」）
 // startMu 串行化生成服务创建、换代与启动；锁序为 startMu → accountsMu → configMu → mu
 // launchMu 仅作为叶子锁单独或于 startMu 内持有
@@ -143,10 +148,12 @@ type runtimeManager struct {
 	apiKey atomic.Pointer[apiKeySnapshot]
 	// egressProxyVal 是管理进程访问外网使用的默认代理，为空时回退系统代理，保存 PROXY 后立即替换
 	egressProxyVal atomic.Pointer[string]
-	ledger         *requestdb.Store
-	prompts        *promptdb.Store
-	states         api.StateStore
-	logs           *logOutput
+	// browserSem 限制同时运行的交互远程浏览器数量，容量为 maxInteractiveBrowsers
+	browserSem chan struct{}
+	ledger     *requestdb.Store
+	prompts    *promptdb.Store
+	states     api.StateStore
+	logs       *logOutput
 }
 
 func newRuntimeManager(
@@ -159,6 +166,7 @@ func newRuntimeManager(
 	manager := &runtimeManager{
 		lifecycle: ctx, configPath: configPath, activeManagement: cfg,
 		overrides: overrides, requests: requests, factory: buildRuntimeGeneration,
+		browserSem: make(chan struct{}, maxInteractiveBrowsers),
 	}
 	generation, err := manager.factory(ctx, ctx, cfg, requests)
 	if err != nil {
@@ -771,6 +779,26 @@ func (manager *runtimeManager) VerifyAccount(ctx context.Context, id string, vie
 		return api.AdminAccount{}, err
 	}
 	return manager.currentAdmin().VerifyAccount(ctx, id, view)
+}
+
+// OpenAccountBrowser 限制并发槽位并在 Camoufox 就绪后以账户独立指纹打开远程交互浏览器，期间不阻止生成服务换代
+func (manager *runtimeManager) OpenAccountBrowser(ctx context.Context, id string, startURL string, view *camoufoxnative.LiveView) (api.AdminAccount, error) {
+	if manager.browserSem != nil {
+		select {
+		case manager.browserSem <- struct{}{}:
+			defer func() { <-manager.browserSem }()
+		default:
+			return api.AdminAccount{}, &adminOperationError{
+				status:  http.StatusTooManyRequests,
+				code:    "browser_limit_reached",
+				message: fmt.Sprintf("同时打开的远程浏览器已达上限（%d 个），请先关闭其他浏览器窗口后再试", cap(manager.browserSem)),
+			}
+		}
+	}
+	if err := manager.prepareLoginCamoufox(ctx, id); err != nil {
+		return api.AdminAccount{}, err
+	}
+	return manager.currentAdmin().OpenAccountBrowser(ctx, id, startURL, view)
 }
 
 // prepareLoginCamoufox 在浏览器登录前等 Camoufox 就绪，需要下载时记录等待，失败时记录原因

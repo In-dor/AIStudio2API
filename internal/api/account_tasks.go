@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,7 +37,7 @@ type AccountTaskItem struct {
 	Note string `json:"note,omitempty"`
 }
 
-// 账户任务中一个账户的步骤：等待在浏览器中登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待在验证页完成验证
+// 账户任务中一个账户的步骤：等待在浏览器中登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待在验证页完成验证、交互浏览账户
 const (
 	TaskStepLogin     = "login"
 	TaskStepReading   = "reading"
@@ -43,6 +45,7 @@ const (
 	TaskStepSaving    = "saving"
 	TaskStepVerifying = "verifying"
 	TaskStepVerify    = "verify"
+	TaskStepBrowse    = "browse"
 )
 
 type taskStepContextKey struct{}
@@ -52,6 +55,14 @@ type taskLabelContextKey struct{}
 type taskLabelReportContextKey struct{}
 
 type taskNoteContextKey struct{}
+
+type taskFinishContextKey struct{}
+
+// TaskFinishChannel 返回 ctx 所属账户任务的保存并关闭信号通道，未关联时返回 nil
+func TaskFinishChannel(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(taskFinishContextKey{}).(<-chan struct{})
+	return ch
+}
 
 // TaskLabel 返回 ctx 所属账户任务当前处理的账户标签，未关联任务时返回空串
 func TaskLabel(ctx context.Context) string {
@@ -117,6 +128,7 @@ type accountTasks struct {
 type accountTaskEntry struct {
 	task   AccountTask
 	cancel context.CancelFunc
+	finish func()
 }
 
 // accountTaskUpdate 在持锁状态下更新任务进度并广播快照，任务已移除后忽略更新
@@ -129,11 +141,15 @@ func (task AccountTask) clone() AccountTask {
 
 // start 登记任务并在不随请求取消的 context 中运行 run，run 返回后有账户失败时任务为 failed，否则为 done
 func (tasks *accountTasks) start(r *http.Request, task AccountTask, run func(context.Context, accountTaskUpdate)) AccountTask {
+	return tasks.startWithFinish(r, task, nil, run)
+}
+
+func (tasks *accountTasks) startWithFinish(r *http.Request, task AccountTask, finish func(), run func(context.Context, accountTaskUpdate)) AccountTask {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	task.ID = rand.Text()
 	task.State = "running"
 	task.StartedAt = time.Now().UTC()
-	entry := &accountTaskEntry{task: task.clone(), cancel: cancel}
+	entry := &accountTaskEntry{task: task.clone(), cancel: cancel, finish: finish}
 	tasks.mu.Lock()
 	tasks.tasks = append(tasks.tasks, entry)
 	tasks.publishLocked()
@@ -163,6 +179,22 @@ func (tasks *accountTasks) list() []AccountTask {
 	tasks.mu.Lock()
 	defer tasks.mu.Unlock()
 	return tasks.snapshotLocked()
+}
+
+// finish 触发进行中任务的正常完成回调（如交互浏览器的保存并关闭）而不移除任务条目，任务不存在时返回 false
+func (tasks *accountTasks) finish(id string) bool {
+	tasks.mu.Lock()
+	index := slices.IndexFunc(tasks.tasks, func(entry *accountTaskEntry) bool { return entry.task.ID == id })
+	if index < 0 {
+		tasks.mu.Unlock()
+		return false
+	}
+	finishFn := tasks.tasks[index].finish
+	tasks.mu.Unlock()
+	if finishFn != nil {
+		finishFn()
+	}
+	return true
 }
 
 // remove 取消进行中的任务或关闭已结束的任务，任务不存在时返回 false
@@ -266,6 +298,14 @@ func (s *server) handleAccountTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]AccountTask{"tasks": s.accountTasks.list()})
 }
 
+func (s *server) handleFinishAccountTask(w http.ResponseWriter, r *http.Request) {
+	if !s.accountTasks.finish(r.PathValue("id")) {
+		writeAdminError(w, http.StatusNotFound, "task_not_found", "Account task not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *server) handleDeleteAccountTask(w http.ResponseWriter, r *http.Request) {
 	if !s.accountTasks.remove(r.PathValue("id")) {
 		writeAdminError(w, http.StatusNotFound, "task_not_found", "Account task not found")
@@ -344,6 +384,44 @@ func (s *server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 			return s.config.Admin.VerifyAccount(ctx, id, view)
 		})
 	})
+}
+
+// handleBrowseAccount 在账户任务中以账户独立指纹与隔离环境打开交互远程浏览器，保存并关闭后写回变更并刷新状态
+func (s *server) handleBrowseAccount(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		View string `json:"view"`
+		URL  string `json:"url"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &input); err != nil && !errors.Is(err, io.EOF) {
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	id := r.PathValue("id")
+	view, release := s.loginView(r, input.View)
+	task := AccountTask{Kind: "browse", Items: []AccountTaskItem{{Label: id, State: "pending"}}}
+	if view != nil {
+		task.View = input.View
+	}
+	finishCh := make(chan struct{})
+	var finishOnce sync.Once
+	triggerFinish := func() {
+		finishOnce.Do(func() {
+			close(finishCh)
+			if view != nil {
+				view.RequestFinish()
+			}
+		})
+	}
+	started := s.accountTasks.startWithFinish(r, task, triggerFinish, func(ctx context.Context, update accountTaskUpdate) {
+		defer release()
+		browseCtx := context.WithValue(ctx, taskFinishContextKey{}, (<-chan struct{})(finishCh))
+		runAccountTaskItems(browseCtx, update, 1, func(itemCtx context.Context, _ int) (AdminAccount, error) {
+			return s.config.Admin.OpenAccountBrowser(itemCtx, id, input.URL, view)
+		})
+	})
+	writeJSON(w, http.StatusAccepted, map[string]AccountTask{"task": started})
 }
 
 const refreshTaskConcurrency = 4

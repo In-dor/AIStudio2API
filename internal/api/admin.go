@@ -34,6 +34,7 @@ type AdminService interface {
 	DeleteAccount(context.Context, string) error
 	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)
 	VerifyAccount(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)
+	OpenAccountBrowser(context.Context, string, string, *camoufoxnative.LiveView) (AdminAccount, error)
 	RefreshAccount(context.Context, string) (AdminAccountRefresh, error)
 	StartService(context.Context) (AdminStatus, error)
 	StopService(context.Context) (AdminStatus, error)
@@ -246,6 +247,8 @@ type AdminAccount struct {
 	// DeviceBoundSession 表示账户处于无本地 Chrome OAuth 与远程配对续签材料的设备绑定会话，约 2 小时内失效
 	// 判定依据为已持久化 device_bound 标记，或含 __Secure-1PSIDRTS、DBSC 载荷长度的 __Secure-1PSIDTS / __Secure-3PSIDTS
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// Drive 是账户的 Google Drive 授权状态（"granted"、"denied" 或未知时省略）
+	Drive string `json:"drive,omitempty"`
 	// MigratedModels 是账户目录中被 Google 迁移到任务接口的模型 ID，没有时省略
 	MigratedModels []string `json:"migrated_models,omitempty"`
 	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
@@ -471,6 +474,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/accounts/import/cookies/discover", s.handleDiscoverCookieAccounts)
 	mux.HandleFunc("POST /api/accounts/import/cookies", s.handleImportCookieAccounts)
 	mux.HandleFunc("GET /api/accounts/tasks", s.handleAccountTasks)
+	mux.HandleFunc("POST /api/accounts/tasks/{id}/finish", s.handleFinishAccountTask)
 	mux.HandleFunc("DELETE /api/accounts/tasks/{id}", s.handleDeleteAccountTask)
 	mux.HandleFunc("GET /api/pairing", s.handleActivePairing)
 	mux.HandleFunc("POST /api/pairing", s.handleCreatePairing)
@@ -481,6 +485,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.handleDeleteAccount)
 	mux.HandleFunc("POST /api/accounts/{id}/login", s.handleLoginAccount)
 	mux.HandleFunc("POST /api/accounts/{id}/verify", s.handleVerifyAccount)
+	mux.HandleFunc("POST /api/accounts/{id}/browser", s.handleBrowseAccount)
 	mux.HandleFunc("GET /api/login-view/{view}", s.handleLoginView)
 	mux.HandleFunc("POST /api/accounts/{id}/refresh", s.handleRefreshAccount)
 	mux.HandleFunc("POST /api/accounts/refresh", s.handleRefreshAccounts)

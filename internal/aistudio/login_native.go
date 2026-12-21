@@ -20,6 +20,37 @@ type NativeLoginDriver struct {
 
 var _ IsolatedLoginDriver = (*NativeLoginDriver)(nil)
 var _ AccountVerifyDriver = (*NativeLoginDriver)(nil)
+var _ AccountBrowseDriver = (*NativeLoginDriver)(nil)
+
+// BrowserSessionOptions 描述在独立 Camoufox 中交互打开已有账户的环境与控制参数
+type BrowserSessionOptions struct {
+	Directory        string
+	StorageStatePath string
+	CacheDirectory   string
+	StorageState     StorageState
+	AuthUser         int
+	StartURL         string
+	Proxy            string
+	Locale           string
+	Timezone         string
+	View             *camoufoxnative.LiveView
+	OnReady          func()
+	FinishCh         <-chan struct{}
+}
+
+// BrowserSessionResult 返回交互浏览器保存并关闭时导出的认证状态与观察到的邮箱、Drive 授权状态
+type BrowserSessionResult struct {
+	StorageState StorageState
+	Email        string
+	DriveAccess  DriveAccess
+	CloseError   string
+	Saved        bool
+}
+
+// AccountBrowseDriver 定义在独立浏览器中交互打开已有账户的能力
+type AccountBrowseDriver interface {
+	Browse(context.Context, BrowserSessionOptions) (BrowserSessionResult, error)
+}
 
 // NewNativeLoginDriver 将 camoufoxPath 归一为绝对路径后创建登录驱动
 func NewNativeLoginDriver(camoufoxPath string) (*NativeLoginDriver, error) {
@@ -123,4 +154,55 @@ func (driver *NativeLoginDriver) Verify(ctx context.Context, request AccountVeri
 		}
 	}
 	return camoufoxnative.Verify(ctx, options)
+}
+
+// Browse 启动隔离 Camoufox 载入已有账户的指纹与认证状态供用户交互操作，收到完成信号后导出最新状态
+func (driver *NativeLoginDriver) Browse(ctx context.Context, request BrowserSessionOptions) (BrowserSessionResult, error) {
+	var encoded []byte
+	if len(request.StorageState.Cookies) > 0 || len(request.StorageState.Origins) > 0 {
+		var err error
+		encoded, err = json.Marshal(request.StorageState)
+		if err != nil {
+			return BrowserSessionResult{}, fmt.Errorf("编码账户认证状态: %w", err)
+		}
+	}
+	raw, err := camoufoxnative.Browse(ctx, camoufoxnative.BrowseOptions{
+		ExecutablePath:   driver.camoufox,
+		Directory:        request.Directory,
+		StorageStatePath: request.StorageStatePath,
+		CacheDirectory:   request.CacheDirectory,
+		StorageStateJSON: encoded,
+		AuthUser:         request.AuthUser,
+		StartURL:         request.StartURL,
+		Locale:           request.Locale,
+		Timezone:         request.Timezone,
+		Proxy:            request.Proxy,
+		Timeout:          loginTimeout,
+		View:             request.View,
+		OnReady:          request.OnReady,
+		FinishCh:         request.FinishCh,
+	})
+	if err != nil {
+		return BrowserSessionResult{}, err
+	}
+	var state StorageState
+	if raw.Saved && len(raw.StorageStateJSON) > 0 {
+		if err := json.Unmarshal(raw.StorageStateJSON, &state); err != nil {
+			return BrowserSessionResult{}, fmt.Errorf("解析交互浏览器状态: %w", err)
+		}
+	}
+	var driveAccess DriveAccess
+	switch raw.DriveAccess {
+	case string(DriveGranted):
+		driveAccess = DriveGranted
+	case string(DriveDenied):
+		driveAccess = DriveDenied
+	}
+	return BrowserSessionResult{
+		StorageState: state,
+		Email:        raw.Email,
+		DriveAccess:  driveAccess,
+		CloseError:   raw.CloseError,
+		Saved:        raw.Saved,
+	}, nil
 }

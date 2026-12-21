@@ -54,6 +54,8 @@ export interface Account {
   // device_bound_session 表示账户为设备绑定会话且缺少续签材料，约 2 小时内失效
   // 判定依据含 __Secure-1PSIDRTS、DBSC 载荷长度的 1PSIDTS/3PSIDTS 或绑定标记
   device_bound_session?: boolean
+  // drive 表示账户 Google Drive 授权状态：granted 已授权，denied 未授权，空或省略表示尚未检测
+  drive?: '' | 'granted' | 'denied'
   // migrated_models 是账户目录中被 Google 迁移到任务接口的模型 ID
   migrated_models?: string[]
   // callable_models 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
@@ -148,16 +150,16 @@ export interface AccountTaskItem {
   state: 'pending' | 'running' | 'done' | 'failed'
   code?: string
   error?: string
-  // step 是处理中的账户当前的步骤：等待登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待扫码验证
-  step?: 'login' | 'reading' | 'checking' | 'saving' | 'verifying' | 'verify'
+  // step 是处理中的账户当前的步骤：等待登录、读取浏览器里的登录状态、检查 AI Studio 访问、保存账户、核对验证状态、等待扫码验证、远程浏览
+  step?: 'login' | 'reading' | 'checking' | 'saving' | 'verifying' | 'verify' | 'browse'
   // note 是进行中的账户最近一次核对验证状态没有成功的原因
   note?: string
 }
 
-// AccountTask 是在服务端运行的添加、重新登录、验证或刷新账户任务，view 为显示登录或验证画面的窗口 ID；刷新任务中账户的 label 为账户 ID
+// AccountTask 是在服务端运行的添加、重新登录、验证、远程浏览或刷新账户任务，view 为显示登录、验证或远程浏览器画面的窗口 ID；刷新任务中账户的 label 为账户 ID
 export interface AccountTask {
   id: string
-  kind: 'login' | 'relogin' | 'verify' | 'chrome' | 'cookies' | 'browser' | 'refresh'
+  kind: 'login' | 'relogin' | 'verify' | 'browse' | 'chrome' | 'cookies' | 'browser' | 'refresh'
   view?: string
   state: 'running' | 'done' | 'failed'
   items: AccountTaskItem[]

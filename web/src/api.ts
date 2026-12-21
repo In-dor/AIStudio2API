@@ -231,6 +231,8 @@ export const api = {
     ).task,
   dismissAccountTask: (id: string) =>
     requestCommand(`/api/accounts/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  finishAccountTask: (id: string) =>
+    requestCommand(`/api/accounts/tasks/${encodeURIComponent(id)}/finish`, { method: 'POST' }),
   activePairing: () => requestJSON<PairingToken>('/api/pairing'),
   createPairing: () => requestJSON<PairingToken>('/api/pairing', { method: 'POST' }),
   updateAccount: (id: string, draft: AccountDraft, signal?: AbortSignal) =>
@@ -258,6 +260,13 @@ export const api = {
       await requestJSON<AccountTaskResponse>(`/api/accounts/${encodeURIComponent(id)}/verify`, {
         method: 'POST',
         body: jsonBody({ view }),
+      })
+    ).task,
+  openAccountBrowser: async (id: string, view: string, url?: string) =>
+    (
+      await requestJSON<AccountTaskResponse>(`/api/accounts/${encodeURIComponent(id)}/browser`, {
+        method: 'POST',
+        body: jsonBody({ view, ...(url ? { url } : {}) }),
       })
     ).task,
   loginViewURL: (view: string) =>
