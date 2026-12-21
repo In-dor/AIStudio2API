@@ -55,9 +55,9 @@ GHCR_REPO="${GHCR_REPO:-ghcr.io/in-dor/aistudio2api}"
 GH_REPO="${GH_REPO:-In-dor/AIStudio2API}"
 ARCH_OVERRIDE=""
 
-# 部署与健康检查参数
-COMPOSE_FILE="${COMPOSE_FILE:-/vol1/1000/docker-build/AIStudio2API/docker-compose.yml}"
-HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:7864/health}"
+# 部署与健康检查参数（留空时在解析参数后按仓库目录与 Compose 端口映射自动探测）
+COMPOSE_FILE="${COMPOSE_FILE:-}"
+HEALTH_URL="${HEALTH_URL:-}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-30}"
 
 # 内存告警阈值（MiB）
@@ -187,8 +187,13 @@ GHCR / Release 选项:
   --deploy                    构建/拉取完成后自动重启 Compose、等待健康检查并清理旧镜像
                               （仅当旧镜像 ID 与新镜像 ID 不同时清理；绝不执行 docker builder prune）
   --compose-file <path>       docker compose 文件路径
-                              （默认: ${COMPOSE_FILE}）
-  --health-url <url>          健康检查 URL（默认: ${HEALTH_URL}）
+                              （默认自动探测：若仓库目录以 -src 结尾且同级去掉 -src 目录下存在
+                              docker-compose.yml 则使用该文件，否则使用 <REPO_DIR>/docker-compose.yml；
+                              可用 COMPOSE_FILE 环境变量覆盖）
+  --health-url <url>          健康检查 URL
+                              （默认自动探测：解析 --compose-file 中映射到容器 2048 端口的宿主机端口
+                              并拼接 http://127.0.0.1:<port>/health，未命中时回退
+                              http://127.0.0.1:2048/health；可用 HEALTH_URL 环境变量覆盖）
   --health-timeout <sec>      健康检查超时秒数（默认: ${HEALTH_TIMEOUT}）
 
 常用示例:
@@ -541,6 +546,60 @@ parse_args() {
 
     if [[ -n "${ARCH_OVERRIDE}" && "${ARCH_OVERRIDE}" != "amd64" && "${ARCH_OVERRIDE}" != "arm64" ]]; then
         die "参数 --arch 仅支持 amd64 或 arm64，当前值: ${ARCH_OVERRIDE}"
+    fi
+
+    resolve_deploy_defaults
+}
+
+# ------------------------------------------------------------------------------
+# Compose 文件与健康检查地址自动探测（CLI / 环境变量优先）
+# ------------------------------------------------------------------------------
+detect_default_compose_file() {
+    if [[ "${REPO_DIR}" == *-src && -f "${REPO_DIR%-src}/docker-compose.yml" ]]; then
+        printf '%s\n' "${REPO_DIR%-src}/docker-compose.yml"
+    else
+        printf '%s\n' "${REPO_DIR}/docker-compose.yml"
+    fi
+}
+
+detect_compose_health_port() {
+    local compose_path="$1"
+    [[ -f "${compose_path}" ]] || return 0
+    awk '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/[[:space:]]*#.*/, "", line)
+            if (line ~ /^[[:space:]]*-[[:space:]]*/) {
+                sub(/^[[:space:]]*-[[:space:]]*/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                gsub(/^["'\'']|["'\'']$/, "", line)
+                sub(/\/[Tt][Cc][Pp]$/, "", line)
+                if (line ~ /^(\[[^]]+\]:|[0-9A-Za-z._-]+:)?[0-9]+:2048$/) {
+                    sub(/:2048$/, "", line)
+                    sub(/^.*:/, "", line)
+                    if (line ~ /^[1-9][0-9]*$/ && (line + 0) <= 65535) {
+                        print line
+                        exit
+                    }
+                }
+            }
+        }
+    ' "${compose_path}"
+}
+
+resolve_deploy_defaults() {
+    if [[ -z "${COMPOSE_FILE}" ]]; then
+        COMPOSE_FILE="$(detect_default_compose_file)"
+    fi
+    if [[ -z "${HEALTH_URL}" ]]; then
+        local detected_port=""
+        detected_port="$(detect_compose_health_port "${COMPOSE_FILE}")"
+        if [[ -n "${detected_port}" ]]; then
+            HEALTH_URL="http://127.0.0.1:${detected_port}/health"
+        else
+            HEALTH_URL="http://127.0.0.1:2048/health"
+        fi
     fi
 }
 

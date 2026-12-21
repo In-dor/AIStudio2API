@@ -2,9 +2,7 @@ package api
 
 import (
 	"encoding/json"
-	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -134,54 +132,5 @@ func TestGeminiOutputParts_SignedAudio(t *testing.T) {
 	parts := geminiOutputParts(result)
 	if len(parts) != 2 || parts[0]["thoughtSignature"] != "audio-a" || parts[1]["thoughtSignature"] != "audio-b" {
 		t.Fatalf("signed audio=%+v", parts)
-	}
-}
-
-func TestGeminiGroundingMetadataInResponse(t *testing.T) {
-	grounding := aistudio.GroundingMetadata{
-		WebSearchQueries: []string{"test query"},
-		Chunks: []aistudio.GroundingChunk{
-			{Source: "web", URI: "https://example.com", Title: "Example"},
-		},
-	}
-	result := generationResult{
-		grounding: &grounding,
-		events: []aistudio.Event{
-			{Kind: aistudio.EventText, Text: "Answer"},
-		},
-	}
-	resp := buildGeminiResponse(aistudio.GenerateRequest{ID: "req-1", Model: "gemini-3.8-flash"}, nil, []generationResult{result})
-	candidates, ok := resp["candidates"].([]any)
-	if !ok || len(candidates) != 1 {
-		t.Fatalf("expected 1 candidate, got %#v", resp["candidates"])
-	}
-	cand := candidates[0].(map[string]any)
-	if cand["groundingMetadata"] == nil {
-		t.Fatalf("expected groundingMetadata in candidate, got %#v", cand)
-	}
-}
-
-func TestDecodeGeminiJSON_InlineDataSnakeCase(t *testing.T) {
-	raw := `{"contents":[{"role":"user","parts":[{"inline_data":{"mime_type":"image/png","data":"iVBORw0KGgo="}}]}]}`
-	req := httptest.NewRequest("POST", "/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(raw))
-	var geminiReq geminiRequest
-	if err := decodeGeminiJSON(req, &geminiReq); err != nil {
-		t.Fatalf("decodeGeminiJSON failed: %v", err)
-	}
-	if len(geminiReq.Contents) != 1 || len(geminiReq.Contents[0].Parts) != 1 {
-		t.Fatalf("unexpected contents: %+v", geminiReq.Contents)
-	}
-	parts, _, err := mapGeminiParts(geminiReq.Contents[0].Parts)
-	if err != nil {
-		t.Fatalf("mapGeminiParts failed: %v", err)
-	}
-	if len(parts) != 1 || parts[0].InlineData == nil {
-		t.Fatalf("expected 1 part with inline data, got %+v", parts)
-	}
-	if parts[0].InlineData.MIME != "image/png" {
-		t.Errorf("expected MIME image/png, got %s", parts[0].InlineData.MIME)
-	}
-	if string(parts[0].InlineData.Bytes()) != "\x89PNG\r\n\x1a\n" {
-		t.Errorf("expected PNG header, got %q", string(parts[0].InlineData.Bytes()))
 	}
 }

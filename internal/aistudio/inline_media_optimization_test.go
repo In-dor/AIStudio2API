@@ -17,7 +17,52 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
-// TestStickyRoutingForInlineMedia 测试内联附件键提取、InlineMediaAccounts 按字节/命中数排序、空 allowed 切片过滤、分层 PreferIdlePage 调度及过期过滤
+func jsonProtoOK(body string) *RPCResponse {
+	return &RPCResponse{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func newTestReadyAccount(id string, modelIDs ...string) *Account {
+	if len(modelIDs) == 0 {
+		modelIDs = []string{"gemini-2.5-flash"}
+	}
+	models := make([]Model, 0, len(modelIDs))
+	for _, m := range modelIDs {
+		models = append(models, Model{ID: m, Methods: []string{"generateContent"}})
+	}
+	return &Account{
+		ID:      id,
+		Config:  AccountConfig{Enabled: true},
+		State:   AccountReady,
+		Models:  models,
+		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
+	}
+}
+
+func newTestDriveRPC(token, folder string, onCall func(RPCRequest) (*RPCResponse, error)) *testRPCTransport {
+	return &testRPCTransport{
+		handler: func(req RPCRequest) (*RPCResponse, error) {
+			if onCall != nil {
+				if resp, err := onCall(req); resp != nil || err != nil {
+					return resp, err
+				}
+			}
+			switch req.Method {
+			case "GenerateAccessToken":
+				return jsonProtoOK(fmt.Sprintf("[%q]", token)), nil
+			case "GetAppFolder":
+				return jsonProtoOK(fmt.Sprintf("[%q]", folder)), nil
+			default:
+				return jsonProtoOK(`["ok"]`), nil
+			}
+		},
+	}
+}
+
+// TestStickyRoutingForInlineMedia 测试内联附件键提取、InlineMediaAccounts 按字节/命中数排序、账户状态与精确过期过滤、空 allowed 切片过滤及分层 PreferIdlePage 调度
 func TestStickyRoutingForInlineMedia(t *testing.T) {
 	img1Data := []byte("image-data-1")
 	img2Data := []byte("image-data-2-much-longer-payload")
@@ -54,24 +99,29 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 		t.Errorf("unexpected key2: %+v", key2)
 	}
 
+	makeBinding := func(key inlineMediaKey, usedAt time.Time) ResourceBinding {
+		return ResourceBinding{
+			Kind:        "inline-media",
+			Name:        key.name,
+			MIME:        key.mime,
+			SHA256:      key.sha256,
+			DisplayName: key.name,
+			CreatedAt:   usedAt,
+			UsedAt:      usedAt,
+		}
+	}
+
 	// 测试调度池按命中字节数降序排序与分层 PreferIdlePage 路由
 	now := time.Now().UTC()
-	model := Model{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}
-	acc1 := &Account{ID: "acc-1", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)}}
-	acc2 := &Account{ID: "acc-2", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)}}
-	acc3 := &Account{ID: "acc-3", Config: AccountConfig{Enabled: true}, State: AccountReady, Models: []Model{model}, runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)}}
+	acc1 := newTestReadyAccount("acc-1")
+	acc2 := newTestReadyAccount("acc-2")
+	acc3 := newTestReadyAccount("acc-3")
 
 	// acc2 缓存了 img1 (较短)
-	acc2.runtime.Resources["drive-img-1"] = ResourceBinding{
-		Kind: "inline-media", MIME: key1.mime, SHA256: key1.sha256, DisplayName: key1.name, UsedAt: now,
-	}
+	acc2.runtime.Resources["drive-img-1"] = makeBinding(key1, now)
 	// acc3 缓存了 img1 和 img2 (总字节数最高，命中数也最高)
-	acc3.runtime.Resources["drive-img-1-b"] = ResourceBinding{
-		Kind: "inline-media", MIME: key1.mime, SHA256: key1.sha256, DisplayName: key1.name, UsedAt: now,
-	}
-	acc3.runtime.Resources["drive-img-2-b"] = ResourceBinding{
-		Kind: "inline-media", MIME: key2.mime, SHA256: key2.sha256, DisplayName: key2.name, UsedAt: now,
-	}
+	acc3.runtime.Resources["drive-img-1-b"] = makeBinding(key1, now)
+	acc3.runtime.Resources["drive-img-2-b"] = makeBinding(key2, now)
 
 	// 单账户并发设为 2，便于验证账号忙（active==1 无空闲页）时的分层 PreferIdlePage 行为
 	pool := NewAccountPool([]*Account{acc1, acc2, acc3}, 2)
@@ -163,30 +213,55 @@ func TestStickyRoutingForInlineMedia(t *testing.T) {
 
 	// 4. 验证按字节数优先于附件数：acc-2 仅命中 img2 (32B)，acc-3 仅命中 img1 (12B) 时，acc-2 排在 acc-3 前面
 	delete(acc2.runtime.Resources, "drive-img-1")
-	acc2.runtime.Resources["drive-img-2-only"] = ResourceBinding{
-		Kind: "inline-media", MIME: key2.mime, SHA256: key2.sha256, DisplayName: key2.name, UsedAt: now,
-	}
+	acc2.runtime.Resources["drive-img-2-only"] = makeBinding(key2, now)
 	delete(acc3.runtime.Resources, "drive-img-2-b")
 	byBytes := pool.InlineMediaAccounts(contents, nil)
 	if len(byBytes) != 2 || byBytes[0] != "acc-2" || byBytes[1] != "acc-3" {
 		t.Fatalf("InlineMediaAccounts(by bytes) = %v, want [acc-2 acc-3]", byBytes)
 	}
 
-	// 5. 验证过期缓存不参与 InlineMediaAccounts
-	acc2.runtime.Resources["drive-img-2-only"] = ResourceBinding{
-		Kind: "inline-media", MIME: key2.mime, SHA256: key2.sha256, DisplayName: key2.name, UsedAt: now.Add(-2 * time.Hour),
-	}
-	acc3.runtime.Resources["drive-img-1-b"] = ResourceBinding{
-		Kind: "inline-media", MIME: key1.mime, SHA256: key1.sha256, DisplayName: key1.name, UsedAt: now.Add(-2 * time.Hour),
-	}
-	if expiredPref := pool.InlineMediaAccounts(contents, nil); len(expiredPref) != 0 {
-		t.Fatalf("expected no preferred accounts after expiry, got %v", expiredPref)
-	}
-}
+	// 5. 验证停用/受限/需重登账户与精确 inlineMediaIdle 边界过期绑定均被过滤
+	t.Run("skips ineligible account states and exact inlineMediaIdle expiry", func(t *testing.T) {
+		fresh := now.Add(-10 * time.Minute)
+		expired := now.Add(-inlineMediaIdle)
 
-// TestExtractInlineMediaKeysAndStickyRouting 测试内联附件提取与带内联缓存命中加权的轮询粘性调度（兼容旧名）
-func TestExtractInlineMediaKeysAndStickyRouting(t *testing.T) {
-	TestStickyRoutingForInlineMedia(t)
+		disabledAcc := &Account{
+			ID: "acc-disabled", Config: AccountConfig{Enabled: false}, State: AccountReady,
+			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"f-d1": makeBinding(key1, fresh), "f-d2": makeBinding(key2, fresh)}},
+		}
+		restrictedAcc := &Account{
+			ID: "acc-restricted", Config: AccountConfig{Enabled: true}, State: AccountRestricted,
+			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"f-r1": makeBinding(key1, fresh), "f-r2": makeBinding(key2, fresh)}},
+		}
+		authRequiredAcc := &Account{
+			ID: "acc-auth-required", Config: AccountConfig{Enabled: true}, State: AccountAuthRequired,
+			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"f-a1": makeBinding(key1, fresh), "f-a2": makeBinding(key2, fresh)}},
+		}
+		expiredAcc := &Account{
+			ID: "acc-expired", Config: AccountConfig{Enabled: true}, State: AccountReady,
+			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"f-e1": makeBinding(key1, expired), "f-e2": makeBinding(key2, expired)}},
+		}
+		readyFreshAcc := &Account{
+			ID: "acc-ready-fresh", Config: AccountConfig{Enabled: true}, State: AccountReady,
+			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"f-ok1": makeBinding(key1, fresh)}},
+		}
+
+		ineligibleOnly := NewAccountPool([]*Account{disabledAcc, restrictedAcc, authRequiredAcc, expiredAcc}, 2)
+		if got := ineligibleOnly.InlineMediaAccounts(contents, nil); len(got) != 0 {
+			t.Fatalf("InlineMediaAccounts(ineligible/expired) = %v, want empty", got)
+		}
+
+		mixed := NewAccountPool([]*Account{disabledAcc, restrictedAcc, authRequiredAcc, expiredAcc, readyFreshAcc}, 2)
+		if got := mixed.InlineMediaAccounts(contents, nil); len(got) != 1 || got[0] != readyFreshAcc.ID {
+			t.Fatalf("InlineMediaAccounts(mixed) = %v, want [%s]", got, readyFreshAcc.ID)
+		}
+		if got := mixed.InlineMediaAccounts(contents, []string{disabledAcc.ID}); len(got) != 0 {
+			t.Fatalf("InlineMediaAccounts(allowed=[disabled]) = %v, want empty", got)
+		}
+		if got := mixed.InlineMediaAccounts(contents, []string{}); got != nil {
+			t.Fatalf("InlineMediaAccounts(allowed=[]) = %v, want nil", got)
+		}
+	})
 }
 
 type testRPCTransport struct {
@@ -216,41 +291,12 @@ func (p stubPageCatalogErrorProvider) PageCatalog(_ context.Context, _ string, _
 	return camoufoxnative.PageCatalog{}, p.err
 }
 
-// TestClientDriveCachingAndNoAuthMemoization 测试 fetchDriveTokenFor/fetchAppFolderFor 缓存、AccountPool.driveFull authGeneration 失效、持久化 DriveDenied/DriveGranted 与服务/号池清理入口
+// TestClientDriveCachingAndNoAuthMemoization 测试 fetchDriveTokenFor/fetchAppFolderFor 正负缓存、AccountPool.driveFull authGeneration 失效、持久化 DriveDenied/DriveGranted 与服务/号池清理入口及 GetAppFolder 401 短路恢复
 func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	ctx := context.Background()
 
-	transport := &testRPCTransport{
-		handler: func(req RPCRequest) (*RPCResponse, error) {
-			switch req.Method {
-			case "GenerateAccessToken":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["mock-access-token-xyz"]`)),
-				}, nil
-			case "GetAppFolder":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["app-folder-id-123"]`)),
-				}, nil
-			}
-			return &RPCResponse{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-			}, nil
-		},
-	}
-
-	acc := &Account{
-		ID:      "valid-user",
-		Config:  AccountConfig{Enabled: true},
-		State:   AccountReady,
-		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-	}
+	transport := newTestDriveRPC("mock-access-token-xyz", "app-folder-id-123", nil)
+	acc := newTestReadyAccount("valid-user")
 	pool := NewAccountPool([]*Account{acc}, 2)
 	catalogErr := errors.New("stub-catalog-stop")
 	client := NewClient(ClientOptions{
@@ -259,39 +305,25 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	})
 	service := NewPooledService(pool, client)
 
-	// 1. 测试 fetchDriveTokenFor 缓存（按 account 与 authGen 命中）
-	token1, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration)
-	if err != nil || token1 != "mock-access-token-xyz" {
-		t.Fatalf("first fetchDriveTokenFor failed: token=%s err=%v", token1, err)
-	}
-	token2, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration)
-	if err != nil || token2 != "mock-access-token-xyz" {
-		t.Fatalf("second fetchDriveTokenFor failed: token=%s err=%v", token2, err)
-	}
-	transport.mu.Lock()
-	generateCalls := transport.callCounts["GenerateAccessToken"]
-	transport.mu.Unlock()
-	if generateCalls != 1 {
-		t.Errorf("expected exactly 1 GenerateAccessToken call, got %d", generateCalls)
-	}
-
-	// 2. 测试 fetchAppFolderFor 缓存
-	folder1, err := client.fetchAppFolderFor(ctx, acc.ID, acc, acc.authGeneration, nil)
-	if err != nil || folder1 != "app-folder-id-123" {
-		t.Fatalf("first fetchAppFolderFor failed: folder=%s err=%v", folder1, err)
-	}
-	folder2, err := client.fetchAppFolderFor(ctx, acc.ID, acc, acc.authGeneration, nil)
-	if err != nil || folder2 != "app-folder-id-123" {
-		t.Fatalf("second fetchAppFolderFor failed: folder=%s err=%v", folder2, err)
+	// 1. 测试 fetchDriveTokenFor / fetchAppFolderFor 正缓存（按 account 与 authGen 命中）
+	for i := range 2 {
+		token, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, acc.authGeneration)
+		if err != nil || token != "mock-access-token-xyz" {
+			t.Fatalf("fetchDriveTokenFor #%d failed: token=%s err=%v", i+1, token, err)
+		}
+		folder, err := client.fetchAppFolderFor(ctx, acc.ID, acc, acc.authGeneration, nil)
+		if err != nil || folder != "app-folder-id-123" {
+			t.Fatalf("fetchAppFolderFor #%d failed: folder=%s err=%v", i+1, folder, err)
+		}
 	}
 	transport.mu.Lock()
-	folderCalls := transport.callCounts["GetAppFolder"]
+	generateCalls, folderCalls := transport.callCounts["GenerateAccessToken"], transport.callCounts["GetAppFolder"]
 	transport.mu.Unlock()
-	if folderCalls != 1 {
-		t.Errorf("expected exactly 1 GetAppFolder call, got %d", folderCalls)
+	if generateCalls != 1 || folderCalls != 1 {
+		t.Errorf("expected 1 GenerateAccessToken and 1 GetAppFolder call, got token=%d folder=%d", generateCalls, folderCalls)
 	}
 
-	// 3. 测试 PooledService.InvalidateDriveCache 同时清理 client 缓存与持久化 DriveDenied，但保留 DriveGranted
+	// 2. 测试 PooledService.InvalidateDriveCache 同时清理 client 缓存与持久化 DriveDenied，但保留 DriveGranted
 	pool.recordDriveAccess(acc, DriveDenied)
 	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
 		t.Fatalf("driveUnavailableState before invalidate = (%v,%v), want (true,false)", unavail, quota)
@@ -313,8 +345,7 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Fatalf("fetchAppFolderFor after invalidate failed: %v", err)
 	}
 	transport.mu.Lock()
-	generateCallsAfterInvalidate := transport.callCounts["GenerateAccessToken"]
-	folderCallsAfterInvalidate := transport.callCounts["GetAppFolder"]
+	generateCallsAfterInvalidate, folderCallsAfterInvalidate := transport.callCounts["GenerateAccessToken"], transport.callCounts["GetAppFolder"]
 	transport.mu.Unlock()
 	if generateCallsAfterInvalidate != 2 || folderCallsAfterInvalidate != 2 {
 		t.Errorf("expected 2 token & folder calls after invalidate, got token=%d folder=%d", generateCallsAfterInvalidate, folderCallsAfterInvalidate)
@@ -328,7 +359,7 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected InvalidateDriveCache to preserve DriveGranted, got %q", grantedAfterInvalidate)
 	}
 
-	// 4. 测试方案 A：内存 markDriveFull 跟踪 authGeneration 并在代次变更或 TTL 到期后失效；持久化 DriveDenied 不随 authGeneration++ 失效
+	// 3. 测试内存 markDriveFull 跟踪 authGeneration 并在代次变更或 TTL 到期后失效；持久化 DriveDenied 不随 authGeneration++ 失效
 	pool.markDriveFull(acc)
 	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || !quota {
 		t.Fatalf("driveUnavailableState(full) = (%v,%v), want (true,true)", unavail, quota)
@@ -339,7 +370,6 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
 		t.Errorf("expected authGeneration bump to invalidate prior driveFull mark")
 	}
-	// 新代次重新写入配额满标记，并在 driveQuotaFullTTL 到期后自动清除
 	pool.markDriveFull(acc)
 	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || !quota {
 		t.Fatalf("driveUnavailableState(quota) = (%v,%v), want (true,true)", unavail, quota)
@@ -347,7 +377,6 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now().Add(driveQuotaFullTTL+time.Second)); unavail {
 		t.Errorf("expected driveUnavailableState to expire after driveQuotaFullTTL")
 	}
-	// 持久化 DriveDenied 不随 authGeneration++ 失效
 	pool.recordDriveAccess(acc, DriveDenied)
 	pool.mu.Lock()
 	acc.authGeneration++
@@ -356,7 +385,7 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected persistent DriveDenied to survive authGeneration bump, got (%v,%v)", unavail, quota)
 	}
 
-	// 5. 测试 ClearAccountState、RefreshAccountModels、RefreshAccountState(wait=true) 与 VerifyAccount 清理 driveFull / DriveDenied，且不抹掉 DriveGranted
+	// 4. 测试 ClearAccountState、RefreshAccountModels、RefreshAccountState(wait=false/true) 与 VerifyAccount 清理 driveFull / DriveDenied，且不抹掉 DriveGranted
 	pool.recordDriveAccess(acc, DriveDenied)
 	pool.markDriveFull(acc)
 	if err := pool.ClearAccountState(acc.ID); err != nil {
@@ -394,7 +423,6 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected RefreshAccountModels to clear DriveDenied")
 	}
 
-	// RefreshAccountState(wait=false) 不主动清空，wait=true 清空
 	pool.recordDriveAccess(acc, DriveDenied)
 	if _, err := service.RefreshAccountState(ctx, acc.ID, false); !errors.Is(err, catalogErr) {
 		t.Fatalf("RefreshAccountState(wait=false) err = %v, want %v", err, catalogErr)
@@ -422,6 +450,110 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 	var nilSvc *PooledService
 	nilSvc.InvalidateDriveCache(acc.ID)
 	(&PooledService{}).InvalidateDriveCache(acc.ID)
+
+	// 5. 端到端验证 GetAppFolder 401 unauthorized_client 写入持久化 DriveDenied 并短路，经 InvalidateDriveCache 清除后恢复正常上传并写入正缓存与 DriveGranted
+	t.Run("GetAppFolder unauthorized_client negative cache and recovery", func(t *testing.T) {
+		var rpcCalls atomic.Int32
+		var deny atomic.Bool
+		deny.Store(true)
+
+		base := newTestDriveRPC("token-123", "folder-123", func(req RPCRequest) (*RPCResponse, error) {
+			rpcCalls.Add(1)
+			if deny.Load() && (req.Method == "GetAppFolder" || req.Method == "GenerateAccessToken") {
+				return nil, &RPCError{
+					Method:     req.Method,
+					StatusCode: http.StatusUnauthorized,
+					Code:       16,
+					Message:    "OAuth error: unauthorized_client.",
+				}
+			}
+			return nil, nil
+		})
+		driveTr := &testDriveRPCTransport{testRPCTransport: base}
+		noAuthAcc := newTestReadyAccount("acc-drive-noauth")
+		noAuthPool := NewAccountPool([]*Account{noAuthAcc}, 2)
+		noAuthClient := NewClient(ClientOptions{Transport: driveTr})
+		noAuthSvc := NewPooledService(noAuthPool, noAuthClient)
+
+		lease, err := noAuthPool.AcquireFor(ctx, AccountSelection{AccountID: noAuthAcc.ID, anyState: true})
+		if err != nil {
+			t.Fatalf("AcquireFor failed: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		video := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("video/mp4", []byte("vid-noauth-1")), DisplayName: "v1.mp4"}}}}
+
+		// 预置 authGen=0 的 token，使首次探测只发 GetAppFolder 单路请求，避免并发 token 游离 flight 干扰计数
+		noAuthClient.storeDriveTokenFor(noAuthAcc.ID, noAuthAcc, 0, "tok-pre", time.Now())
+
+		// 首次上传因 GetAppFolder 401 写入持久化 DriveDenied 并回退内联
+		rew1, c1, err := noAuthSvc.UploadInlineMediaToLease(ctx, lease, video, nil, false)
+		if err != nil || rew1[0].Parts[0].InlineData == nil || rew1[0].Parts[0].File != nil {
+			t.Fatalf("first upload fallback failed: err=%v part=%+v", err, rew1)
+		}
+		_ = c1.Cleanup()
+		if unavail, quota := noAuthPool.driveUnavailableState(noAuthAcc.ID, noAuthAcc, time.Now()); !unavail || quota {
+			t.Fatalf("driveUnavailableState = (%v,%v), want (true,false)", unavail, quota)
+		}
+		callsAfterFirst := rpcCalls.Load()
+		if callsAfterFirst != 1 {
+			t.Fatalf("expected 1 GetAppFolder RPC call, got %d", callsAfterFirst)
+		}
+
+		// 第二次调用命中持久化 DriveDenied 短路，零额外 RPC
+		rew2, c2, err := noAuthSvc.UploadInlineMediaToLease(ctx, lease, video, nil, false)
+		if err != nil || rew2[0].Parts[0].InlineData == nil {
+			t.Fatalf("cached noauth fallback failed: err=%v", err)
+		}
+		_ = c2.Cleanup()
+		if rpcCalls.Load() != callsAfterFirst {
+			t.Fatalf("negative cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterFirst)
+		}
+
+		// DriveDenied 跨越 authGeneration++，经 InvalidateDriveCache 清除后恢复上传并写入正缓存与 DriveGranted
+		deny.Store(false)
+		noAuthPool.mu.Lock()
+		noAuthAcc.authGeneration++
+		newGen := noAuthAcc.authGeneration
+		noAuthPool.mu.Unlock()
+		if unavail, quota := noAuthPool.driveUnavailableState(noAuthAcc.ID, noAuthAcc, time.Now()); !unavail || quota {
+			t.Fatalf("expected persistent DriveDenied to survive authGeneration bump, got (%v,%v)", unavail, quota)
+		}
+		noAuthSvc.InvalidateDriveCache(noAuthAcc.ID)
+		lease2, err := noAuthPool.AcquireFor(ctx, AccountSelection{AccountID: noAuthAcc.ID, anyState: true})
+		if err != nil {
+			t.Fatalf("AcquireFor(lease2) failed: %v", err)
+		}
+		defer func() { _ = lease2.Release() }()
+
+		rew3, c3, err := noAuthSvc.UploadInlineMediaToLease(ctx, lease2, video, nil, false)
+		if err != nil || rew3[0].Parts[0].File == nil {
+			t.Fatalf("upload after InvalidateDriveCache failed: err=%v part=%+v", err, rew3)
+		}
+		_ = c3.Cleanup()
+		if tok := noAuthClient.cachedDriveTokenFor(noAuthAcc.ID, noAuthAcc, newGen); tok != "token-123" {
+			t.Fatalf("cached token = %q, want token-123", tok)
+		}
+		if fld := noAuthClient.cachedAppFolderFor(noAuthAcc.ID, noAuthAcc, newGen); fld != "folder-123" {
+			t.Fatalf("cached appFolder = %q, want folder-123", fld)
+		}
+		callsAfterSuccess := rpcCalls.Load()
+		if tok, err := noAuthClient.fetchDriveTokenFor(ctx, noAuthAcc.ID, noAuthAcc, newGen); err != nil || tok != "token-123" {
+			t.Fatalf("cached fetchDriveTokenFor = (%q,%v)", tok, err)
+		}
+		if fld, err := noAuthClient.fetchAppFolderFor(ctx, noAuthAcc.ID, noAuthAcc, newGen, nil); err != nil || fld != "folder-123" {
+			t.Fatalf("cached fetchAppFolderFor = (%q,%v)", fld, err)
+		}
+		if rpcCalls.Load() != callsAfterSuccess {
+			t.Fatalf("positive cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterSuccess)
+		}
+		noAuthPool.mu.Lock()
+		driveState := noAuthAcc.runtime.Drive
+		noAuthPool.mu.Unlock()
+		if driveState != DriveGranted {
+			t.Fatalf("expected DriveGranted after successful Drive upload, got %q", driveState)
+		}
+	})
 }
 
 // TestCanDirectInlineMediaThreshold 测试 15 MiB 阈值与视频排除在 canAsyncInlineDriveUpload、RequestNeedsSyncDriveUpload 与 RequestPrefersDrive 上的一致性
@@ -626,60 +758,27 @@ func (d *testDriveRPCTransport) DeleteDrive(_ context.Context, _, _, _ string) e
 	return nil
 }
 
-// TestUploadInlineMediaKeepImages 验证 keepImages=true 时图片保持内联、非图片同步上传 Drive，keepImages=false 时小附件走快速直传内联
+// TestUploadInlineMediaKeepImages 验证 keepImages=true 时图片保持内联、非图片同步上传 Drive
 func TestUploadInlineMediaKeepImages(t *testing.T) {
 	ctx := context.Background()
-	base := &testRPCTransport{
-		handler: func(req RPCRequest) (*RPCResponse, error) {
-			switch req.Method {
-			case "GenerateAccessToken":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["mock-token"]`)),
-				}, nil
-			case "GetAppFolder":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["mock-folder"]`)),
-				}, nil
-			}
-			return &RPCResponse{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-			}, nil
-		},
-	}
-	transport := &testDriveRPCTransport{testRPCTransport: base}
-	model := Model{ID: "gemini-omni-flash", Methods: []string{"generateContent"}}
-	acc := &Account{
-		ID:      "acc-omni",
-		Config:  AccountConfig{Enabled: true},
-		State:   AccountReady,
-		Models:  []Model{model},
-		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-	}
+	transport := &testDriveRPCTransport{testRPCTransport: newTestDriveRPC("mock-token", "mock-folder", nil)}
+	acc := newTestReadyAccount("acc-omni", "gemini-omni-flash")
 	pool := NewAccountPool([]*Account{acc}, 2)
-	client := NewClient(ClientOptions{Transport: transport})
-	service := NewPooledService(pool, client)
+	service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
-	lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "acc-omni", anyState: true})
+	lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
 	if err != nil {
 		t.Fatalf("AcquireFor failed: %v", err)
 	}
 	defer func() { _ = lease.Release() }()
 
-	contents := []Content{
-		{
-			Role: RoleUser,
-			Parts: []Part{
-				{InlineData: &Blob{MIME: "image/png", Data: []byte("png-image-bytes")}, DisplayName: "frame.png"},
-				{InlineData: &Blob{MIME: "application/pdf", Data: []byte("%PDF-1.4 mock")}, DisplayName: "doc.pdf"},
-			},
+	contents := []Content{{
+		Role: RoleUser,
+		Parts: []Part{
+			{InlineData: &Blob{MIME: "image/png", Data: []byte("png-image-bytes")}, DisplayName: "frame.png"},
+			{InlineData: &Blob{MIME: "application/pdf", Data: []byte("%PDF-1.4 mock")}, DisplayName: "doc.pdf"},
 		},
-	}
+	}}
 
 	rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, true)
 	if err != nil {
@@ -687,11 +786,9 @@ func TestUploadInlineMediaKeepImages(t *testing.T) {
 	}
 	defer func() { _ = copies.Cleanup() }()
 
-	// 图片应保留为 InlineData，不上传 Drive
 	if rewritten[0].Parts[0].InlineData == nil || rewritten[0].Parts[0].File != nil {
 		t.Fatalf("expected image part to stay inline when keepImages=true, got %+v", rewritten[0].Parts[0])
 	}
-	// PDF 在 InteractionStream 中不支持内联，必须同步上传 Drive 并改写为 File 引用
 	if rewritten[0].Parts[1].File == nil || rewritten[0].Parts[1].InlineData != nil {
 		t.Fatalf("expected non-image PDF part to be uploaded to Drive when keepImages=true, got %+v", rewritten[0].Parts[1])
 	}
@@ -746,58 +843,32 @@ func (m *mockPageUploaderRuntime) uploaded(ctx context.Context, files []FileRef,
 	}
 }
 
-// TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth 验证 Case 3 融合 pageUploader（安全断言 DriveFileReader 不 panic）及 GetAppFolder unauthorized_client 缓存与回退
-func TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth(t *testing.T) {
+// TestUploadInlineMediaWithPageUploader 验证 Case 3 融合 pageUploader（非 DriveFileReader 安全上传与 page token 复用）以及 driveDenied 页面内联短路
+func TestUploadInlineMediaWithPageUploader(t *testing.T) {
 	ctx := context.Background()
+	videoContents := []Content{{
+		Role:  RoleUser,
+		Parts: []Part{{InlineData: &Blob{MIME: "video/mp4", Data: []byte("mock-video-bytes")}, DisplayName: "clip.mp4"}},
+	}}
 
 	t.Run("pageUploader with non-DriveFileReader transport", func(t *testing.T) {
-		base := &testRPCTransport{
-			handler: func(req RPCRequest) (*RPCResponse, error) {
-				if req.Method == "GetAppFolder" {
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["mock-folder"]`)),
-					}, nil
-				}
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-				}, nil
-			},
-		}
+		base := newTestDriveRPC("unused-token", "mock-folder", nil)
 		transport := &testDriveRPCTransport{testRPCTransport: base}
-		acc := &Account{
-			ID:      "acc-uploader",
-			Config:  AccountConfig{Enabled: true},
-			State:   AccountReady,
-			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
+		acc := newTestReadyAccount("acc-uploader")
 		pool := NewAccountPool([]*Account{acc}, 2)
-		client := NewClient(ClientOptions{Transport: transport})
-		service := NewPooledService(pool, client)
+		service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
 		mockRuntime := &mockPageUploaderRuntime{token: "page-cached-token"}
-		pageWorkers.Store("acc-uploader", &NativeWorker{accountID: "acc-uploader", runtime: mockRuntime})
-		t.Cleanup(func() { pageWorkers.Delete("acc-uploader") })
+		pageWorkers.Store(acc.ID, &NativeWorker{accountID: acc.ID, runtime: mockRuntime})
+		t.Cleanup(func() { pageWorkers.Delete(acc.ID) })
 
-		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "acc-uploader", anyState: true})
+		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
 		if err != nil {
 			t.Fatalf("AcquireFor failed: %v", err)
 		}
 		defer func() { _ = lease.Release() }()
 
-		contents := []Content{
-			{
-				Role: RoleUser,
-				Parts: []Part{
-					{InlineData: &Blob{MIME: "video/mp4", Data: []byte("mock-video-bytes")}, DisplayName: "clip.mp4"},
-				},
-			},
-		}
-		rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false)
+		rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, videoContents, nil, false)
 		if err != nil {
 			t.Fatalf("UploadInlineMediaToLease failed: %v", err)
 		}
@@ -813,8 +884,7 @@ func TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth(t *testing.T) {
 			t.Errorf("expected rewritten file ref, got %+v", rewritten[0].Parts[0])
 		}
 		base.mu.Lock()
-		genTokenCalls := base.callCounts["GenerateAccessToken"]
-		countCalls := base.callCounts["CountTokens"]
+		genTokenCalls, countCalls := base.callCounts["GenerateAccessToken"], base.callCounts["CountTokens"]
 		base.mu.Unlock()
 		if genTokenCalls != 0 {
 			t.Errorf("expected GenerateAccessToken skipped when page token available, got %d", genTokenCalls)
@@ -824,109 +894,24 @@ func TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("GetAppFolder unauthorized_client caches driveNoAuth and falls back inline", func(t *testing.T) {
-		base := &testRPCTransport{
-			handler: func(req RPCRequest) (*RPCResponse, error) {
-				if req.Method == "GetAppFolder" {
-					return nil, &RPCError{
-						Method:     "GetAppFolder",
-						StatusCode: http.StatusUnauthorized,
-						Code:       16,
-						Message:    "OAuth error: unauthorized_client.",
-					}
-				}
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-				}, nil
-			},
-		}
-		transport := &testDriveRPCTransport{testRPCTransport: base}
-		acc := &Account{
-			ID:      "acc-folder-noauth",
-			Config:  AccountConfig{Enabled: true},
-			State:   AccountReady,
-			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
-		pool := NewAccountPool([]*Account{acc}, 2)
-		client := NewClient(ClientOptions{Transport: transport})
-		service := NewPooledService(pool, client)
-
-		mockRuntime := &mockPageUploaderRuntime{token: "page-cached-token"}
-		pageWorkers.Store("acc-folder-noauth", &NativeWorker{accountID: "acc-folder-noauth", runtime: mockRuntime})
-		t.Cleanup(func() { pageWorkers.Delete("acc-folder-noauth") })
-
-		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "acc-folder-noauth", anyState: true})
-		if err != nil {
-			t.Fatalf("AcquireFor failed: %v", err)
-		}
-		defer func() { _ = lease.Release() }()
-
-		contents := []Content{
-			{
-				Role: RoleUser,
-				Parts: []Part{
-					{InlineData: &Blob{MIME: "video/mp4", Data: []byte("mock-video-bytes")}, DisplayName: "clip.mp4"},
-				},
-			},
-		}
-		rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false)
-		if err != nil {
-			t.Fatalf("expected inline fallback on GetAppFolder unauthorized_client, got err: %v", err)
-		}
-		defer func() { _ = copies.Cleanup() }()
-
-		if unavailable, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavailable || quota {
-			t.Errorf("expected pool.driveUnavailableState=(true,false) after GetAppFolder unauthorized_client, got (%v,%v)", unavailable, quota)
-		}
-		if rewritten[0].Parts[0].InlineData == nil || rewritten[0].Parts[0].File != nil {
-			t.Errorf("expected part to remain inline on fallback, got %+v", rewritten[0].Parts[0])
-		}
-	})
-
 	t.Run("driveDenied triggers inlined without GenerateAccessToken or GetAppFolder", func(t *testing.T) {
-		base := &testRPCTransport{
-			handler: func(req RPCRequest) (*RPCResponse, error) {
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-				}, nil
-			},
-		}
+		base := newTestDriveRPC("unused-token", "unused-folder", nil)
 		transport := &testDriveRPCTransport{testRPCTransport: base}
-		acc := &Account{
-			ID:      "acc-drive-denied",
-			Config:  AccountConfig{Enabled: true},
-			State:   AccountReady,
-			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
+		acc := newTestReadyAccount("acc-drive-denied")
 		pool := NewAccountPool([]*Account{acc}, 2)
-		client := NewClient(ClientOptions{Transport: transport})
-		service := NewPooledService(pool, client)
+		service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
 		mockRuntime := &mockPageUploaderRuntime{denied: true}
-		pageWorkers.Store("acc-drive-denied", &NativeWorker{accountID: "acc-drive-denied", runtime: mockRuntime})
-		t.Cleanup(func() { pageWorkers.Delete("acc-drive-denied") })
+		pageWorkers.Store(acc.ID, &NativeWorker{accountID: acc.ID, runtime: mockRuntime})
+		t.Cleanup(func() { pageWorkers.Delete(acc.ID) })
 
-		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "acc-drive-denied", anyState: true})
+		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
 		if err != nil {
 			t.Fatalf("AcquireFor failed: %v", err)
 		}
 		defer func() { _ = lease.Release() }()
 
-		contents := []Content{
-			{
-				Role: RoleUser,
-				Parts: []Part{
-					{InlineData: &Blob{MIME: "video/mp4", Data: []byte("mock-video-bytes")}, DisplayName: "clip.mp4"},
-				},
-			},
-		}
-		rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, contents, nil, false)
+		rewritten, copies, err := service.UploadInlineMediaToLease(ctx, lease, videoContents, nil, false)
 		if err != nil {
 			t.Fatalf("expected inline fallback on driveDenied, got err: %v", err)
 		}
@@ -949,14 +934,8 @@ func TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth(t *testing.T) {
 		folderCalls := base.callCounts["GetAppFolder"]
 		countCalls := base.callCounts["CountTokens"]
 		base.mu.Unlock()
-		if genTokenCalls != 0 {
-			t.Errorf("expected GenerateAccessToken not called when driveDenied, got %d", genTokenCalls)
-		}
-		if folderCalls != 0 {
-			t.Errorf("expected GetAppFolder not called when driveDenied, got %d", folderCalls)
-		}
-		if countCalls != 1 {
-			t.Errorf("expected CountTokens called once by inlined, got %d", countCalls)
+		if genTokenCalls != 0 || folderCalls != 0 || countCalls != 1 {
+			t.Errorf("RPC calls=(token=%d, folder=%d, count=%d), want (0, 0, 1)", genTokenCalls, folderCalls, countCalls)
 		}
 		transport.mu.Lock()
 		uploadCount := len(transport.uploads)
@@ -971,41 +950,14 @@ func TestUploadInlineMediaWithPageUploaderAndGetAppFolderNoAuth(t *testing.T) {
 func TestUploadInlineMediaCanceledAfterBeforeUpload(t *testing.T) {
 	ctx := context.Background()
 	prewarmRPC := make(chan string, 4)
-	base := &testRPCTransport{
-		handler: func(req RPCRequest) (*RPCResponse, error) {
-			prewarmRPC <- req.Method
-			switch req.Method {
-			case "GenerateAccessToken":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["mock-token"]`)),
-				}, nil
-			case "GetAppFolder":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["mock-folder"]`)),
-				}, nil
-			}
-			return &RPCResponse{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-			}, nil
-		},
-	}
+	base := newTestDriveRPC("mock-token", "mock-folder", func(req RPCRequest) (*RPCResponse, error) {
+		prewarmRPC <- req.Method
+		return nil, nil
+	})
 	transport := &testDriveRPCTransport{testRPCTransport: base}
-	acc := &Account{
-		ID:      "acc-cancel-after-before",
-		Config:  AccountConfig{Enabled: true},
-		State:   AccountReady,
-		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-	}
+	acc := newTestReadyAccount("acc-cancel-after-before")
 	pool := NewAccountPool([]*Account{acc}, 2)
-	client := NewClient(ClientOptions{Transport: transport})
-	service := NewPooledService(pool, client)
+	service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1024,14 +976,10 @@ func TestUploadInlineMediaCanceledAfterBeforeUpload(t *testing.T) {
 	defer func() { _ = lease.Release() }()
 
 	// 小图片原本符合 Case 2 快速直传与后台预热条件；取消后必须被安全拦截
-	contents := []Content{
-		{
-			Role: RoleUser,
-			Parts: []Part{
-				{InlineData: &Blob{MIME: "image/png", Data: []byte("small-png-bytes")}, DisplayName: "small.png"},
-			},
-		},
-	}
+	contents := []Content{{
+		Role:  RoleUser,
+		Parts: []Part{{InlineData: &Blob{MIME: "image/png", Data: []byte("small-png-bytes")}, DisplayName: "small.png"}},
+	}}
 	rewritten, copies, err := service.UploadInlineMediaToLease(reqCtx, lease, contents, nil, false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled error, got %v", err)
@@ -1054,238 +1002,6 @@ func TestUploadInlineMediaCanceledAfterBeforeUpload(t *testing.T) {
 	transport.mu.Unlock()
 	if uploadCount != 0 {
 		t.Fatalf("expected 0 background Drive uploads after cancel, got %d", uploadCount)
-	}
-}
-
-// TestInlineMediaHitAndAccountFilterStatesAndExpiry 验证 InlineMediaAccounts 跳过停用/受限/需重登账户及过期绑定，且空非 nil allowed 返回 nil
-func TestInlineMediaHitAndAccountFilterStatesAndExpiry(t *testing.T) {
-	now := time.Now().UTC()
-	blob1 := NewBlob("image/png", []byte("filter-state-image-1"))
-	blob2 := NewBlob("image/png", []byte("filter-state-image-2"))
-	contents := []Content{
-		{
-			Role: RoleUser,
-			Parts: []Part{
-				{InlineData: blob1, DisplayName: "img1.png"},
-				{InlineData: blob2, DisplayName: "img2.png"},
-			},
-		},
-	}
-	keys := []inlineMediaKey{
-		inlineMediaKeyOf(contents[0].Parts[0]),
-		inlineMediaKeyOf(contents[0].Parts[1]),
-	}
-
-	makeBinding := func(key inlineMediaKey, usedAt time.Time) ResourceBinding {
-		return ResourceBinding{
-			Kind:        "inline-media",
-			Name:        key.name,
-			MIME:        key.mime,
-			SHA256:      key.sha256,
-			DisplayName: key.name,
-			CreatedAt:   usedAt,
-			UsedAt:      usedAt,
-		}
-	}
-
-	fresh := now.Add(-10 * time.Minute)
-	expired := now.Add(-inlineMediaIdle)
-
-	disabledAcc := &Account{
-		ID:     "acc-disabled",
-		Config: AccountConfig{Enabled: false},
-		State:  AccountReady,
-		runtime: accountRuntimeState{Resources: map[string]ResourceBinding{
-			"file-d1": makeBinding(keys[0], fresh),
-			"file-d2": makeBinding(keys[1], fresh),
-		}},
-	}
-	restrictedAcc := &Account{
-		ID:     "acc-restricted",
-		Config: AccountConfig{Enabled: true},
-		State:  AccountRestricted,
-		runtime: accountRuntimeState{Resources: map[string]ResourceBinding{
-			"file-r1": makeBinding(keys[0], fresh),
-			"file-r2": makeBinding(keys[1], fresh),
-		}},
-	}
-	authRequiredAcc := &Account{
-		ID:     "acc-auth-required",
-		Config: AccountConfig{Enabled: true},
-		State:  AccountAuthRequired,
-		runtime: accountRuntimeState{Resources: map[string]ResourceBinding{
-			"file-a1": makeBinding(keys[0], fresh),
-			"file-a2": makeBinding(keys[1], fresh),
-		}},
-	}
-	expiredAcc := &Account{
-		ID:     "acc-expired",
-		Config: AccountConfig{Enabled: true},
-		State:  AccountReady,
-		runtime: accountRuntimeState{Resources: map[string]ResourceBinding{
-			"file-e1": makeBinding(keys[0], expired),
-			"file-e2": makeBinding(keys[1], expired),
-		}},
-	}
-	readyFreshAcc := &Account{
-		ID:     "acc-ready-fresh",
-		Config: AccountConfig{Enabled: true},
-		State:  AccountReady,
-		runtime: accountRuntimeState{Resources: map[string]ResourceBinding{
-			"file-ok1": makeBinding(keys[0], fresh),
-		}},
-	}
-
-	ineligibleOnly := NewAccountPool([]*Account{disabledAcc, restrictedAcc, authRequiredAcc, expiredAcc}, 2)
-	if got := ineligibleOnly.InlineMediaAccounts(contents, nil); len(got) != 0 {
-		t.Fatalf("InlineMediaAccounts(ineligible/expired) = %v, want empty", got)
-	}
-
-	mixed := NewAccountPool([]*Account{disabledAcc, restrictedAcc, authRequiredAcc, expiredAcc, readyFreshAcc}, 2)
-	if got := mixed.InlineMediaAccounts(contents, nil); len(got) != 1 || got[0] != readyFreshAcc.ID {
-		t.Fatalf("InlineMediaAccounts(mixed) = %v, want [%s]", got, readyFreshAcc.ID)
-	}
-	if got := mixed.InlineMediaAccounts(contents, []string{disabledAcc.ID}); len(got) != 0 {
-		t.Fatalf("InlineMediaAccounts(allowed=[disabled]) = %v, want empty", got)
-	}
-	if got := mixed.InlineMediaAccounts(contents, []string{}); got != nil {
-		t.Fatalf("InlineMediaAccounts(allowed=[]) = %v, want nil", got)
-	}
-}
-
-// TestAppFolderDriveNoAuthNegativeCache 验证持久化 DriveDenied 短路、不随 authGeneration 失效、经 InvalidateDriveCache 清除后恢复正常上传并写入正缓存与 DriveGranted
-func TestAppFolderDriveNoAuthNegativeCache(t *testing.T) {
-	ctx := context.Background()
-	var rpcCalls atomic.Int32
-	var deny atomic.Bool
-	deny.Store(true)
-
-	base := &testRPCTransport{
-		handler: func(req RPCRequest) (*RPCResponse, error) {
-			rpcCalls.Add(1)
-			if deny.Load() && (req.Method == "GetAppFolder" || req.Method == "GenerateAccessToken") {
-				return nil, &RPCError{
-					Method:     req.Method,
-					StatusCode: http.StatusUnauthorized,
-					Code:       16,
-					Message:    "OAuth error: unauthorized_client.",
-				}
-			}
-			if req.Method == "GenerateAccessToken" {
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["token-123"]`)),
-				}, nil
-			}
-			return &RPCResponse{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-				Body:       io.NopCloser(strings.NewReader(`["folder-123"]`)),
-			}, nil
-		},
-	}
-	transport := &testDriveRPCTransport{testRPCTransport: base}
-	acc := &Account{
-		ID:      "acc-drive-noauth",
-		Config:  AccountConfig{Enabled: true},
-		State:   AccountReady,
-		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-	}
-	pool := NewAccountPool([]*Account{acc}, 2)
-	client := NewClient(ClientOptions{Transport: transport})
-	service := NewPooledService(pool, client)
-
-	lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
-	if err != nil {
-		t.Fatalf("AcquireFor failed: %v", err)
-	}
-	defer func() { _ = lease.Release() }()
-
-	video1 := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("video/mp4", []byte("vid-noauth-1")), DisplayName: "v1.mp4"}}}}
-
-	// 预置 authGen=0 的 token，使首次探测只发 GetAppFolder 单路请求，避免并发 token 游离 flight 干扰计数
-	client.storeDriveTokenFor(acc.ID, acc, 0, "tok-pre", time.Now())
-
-	// 1. 首次同步上传因 GetAppFolder 返回 unauthorized_client 写入持久化 DriveDenied 并回退内联
-	rew1, c1, err := service.UploadInlineMediaToLease(ctx, lease, video1, nil, false)
-	if err != nil || rew1[0].Parts[0].InlineData == nil {
-		t.Fatalf("first upload fallback failed: err=%v part=%+v", err, rew1)
-	}
-	_ = c1.Cleanup()
-	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
-		t.Fatalf("driveUnavailableState = (%v,%v), want (true,false)", unavail, quota)
-	}
-	callsAfterFirst := rpcCalls.Load()
-	if callsAfterFirst != 1 {
-		t.Fatalf("expected 1 GetAppFolder RPC call, got %d", callsAfterFirst)
-	}
-
-	// 2. 第二次调用命中持久化 DriveDenied 短路，不再发任何 RPC
-	rew2, c2, err := service.UploadInlineMediaToLease(ctx, lease, video1, nil, false)
-	if err != nil || rew2[0].Parts[0].InlineData == nil {
-		t.Fatalf("cached noauth fallback failed: err=%v", err)
-	}
-	_ = c2.Cleanup()
-	if rpcCalls.Load() != callsAfterFirst {
-		t.Fatalf("negative cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterFirst)
-	}
-
-	// 3. 持久化 DriveDenied 不随 authGeneration++ 失效，经 InvalidateDriveCache 清除后重新探测成功并写入 token/appFolder 正缓存与 DriveGranted
-	deny.Store(false)
-	pool.mu.Lock()
-	acc.authGeneration++
-	newGen := acc.authGeneration
-	pool.mu.Unlock()
-	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || quota {
-		t.Fatalf("expected persistent DriveDenied to survive authGeneration bump, got (%v,%v)", unavail, quota)
-	}
-	service.InvalidateDriveCache(acc.ID)
-	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
-		t.Fatal("expected InvalidateDriveCache to clear persistent DriveDenied")
-	}
-	lease2, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
-	if err != nil {
-		t.Fatalf("AcquireFor(lease2) failed: %v", err)
-	}
-	defer func() { _ = lease2.Release() }()
-
-	rew3, c3, err := service.UploadInlineMediaToLease(ctx, lease2, video1, nil, false)
-	if err != nil || rew3[0].Parts[0].File == nil {
-		t.Fatalf("upload after InvalidateDriveCache failed: err=%v part=%+v", err, rew3)
-	}
-	_ = c3.Cleanup()
-	if tok := client.cachedDriveTokenFor(acc.ID, acc, newGen); tok != "token-123" {
-		t.Fatalf("cached token = %q, want token-123", tok)
-	}
-	if fld := client.cachedAppFolderFor(acc.ID, acc, newGen); fld != "folder-123" {
-		t.Fatalf("cached appFolder = %q, want folder-123", fld)
-	}
-
-	// 4. 再次查询 fetchDriveTokenFor / fetchAppFolderFor 命中正缓存，零新增 RPC，且上传成功后记录 DriveGranted 并受 InvalidateDriveCache 保护
-	callsAfterSuccess := rpcCalls.Load()
-	if tok, err := client.fetchDriveTokenFor(ctx, acc.ID, acc, newGen); err != nil || tok != "token-123" {
-		t.Fatalf("cached fetchDriveTokenFor = (%q,%v)", tok, err)
-	}
-	if fld, err := client.fetchAppFolderFor(ctx, acc.ID, acc, newGen, nil); err != nil || fld != "folder-123" {
-		t.Fatalf("cached fetchAppFolderFor = (%q,%v)", fld, err)
-	}
-	if rpcCalls.Load() != callsAfterSuccess {
-		t.Fatalf("positive cache missed: rpcCalls=%d want %d", rpcCalls.Load(), callsAfterSuccess)
-	}
-	pool.mu.Lock()
-	driveState := acc.runtime.Drive
-	pool.mu.Unlock()
-	if driveState != DriveGranted {
-		t.Fatalf("expected DriveGranted after successful Drive upload, got %q", driveState)
-	}
-	service.InvalidateDriveCache(acc.ID)
-	pool.mu.Lock()
-	driveAfterInvalidate := acc.runtime.Drive
-	pool.mu.Unlock()
-	if driveAfterInvalidate != DriveGranted {
-		t.Fatalf("expected InvalidateDriveCache to preserve DriveGranted, got %q", driveAfterInvalidate)
 	}
 }
 
@@ -1341,53 +1057,19 @@ func (b *blockingDriveRPCTransport) DeleteDrive(_ context.Context, _, _, fileID 
 // TestPrewarmInlineMediaDetachedAndDeduplicated 验证后台 prewarmInlineMediaAsync 脱离已释放租约与已取消请求继续运行，并与后续并发请求经 doInlineUpload 共享去重且绑定结果可被后续请求直接复用
 func TestPrewarmInlineMediaDetachedAndDeduplicated(t *testing.T) {
 	ctx := context.Background()
-	base := &testRPCTransport{
-		handler: func(req RPCRequest) (*RPCResponse, error) {
-			switch req.Method {
-			case "GenerateAccessToken":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["prewarm-token"]`)),
-				}, nil
-			case "GetAppFolder":
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`["prewarm-folder"]`)),
-				}, nil
-			}
-			return &RPCResponse{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-				Body:       io.NopCloser(strings.NewReader(`["ok"]`)),
-			}, nil
-		},
-	}
 	transport := &blockingDriveRPCTransport{
-		testRPCTransport: base,
+		testRPCTransport: newTestDriveRPC("prewarm-token", "prewarm-folder", nil),
 		uploadStarted:    make(chan struct{}, 2),
 		releaseUpload:    make(chan struct{}),
 	}
-	acc := &Account{
-		ID:      "acc-prewarm-dedup",
-		Config:  AccountConfig{Enabled: true},
-		State:   AccountReady,
-		Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-		runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-	}
+	acc := newTestReadyAccount("acc-prewarm-dedup")
 	pool := NewAccountPool([]*Account{acc}, 2)
-	client := NewClient(ClientOptions{Transport: transport})
-	service := NewPooledService(pool, client)
+	service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
-	pdfContents := []Content{
-		{
-			Role: RoleUser,
-			Parts: []Part{
-				{InlineData: NewBlob("application/pdf", []byte("%PDF-1.4 shared-prewarm-payload")), DisplayName: "shared.pdf"},
-			},
-		},
-	}
+	pdfContents := []Content{{
+		Role:  RoleUser,
+		Parts: []Part{{InlineData: NewBlob("application/pdf", []byte("%PDF-1.4 shared-prewarm-payload")), DisplayName: "shared.pdf"}},
+	}}
 
 	// 请求 1 (keepImages=false, <=15MiB): 走 Case 2 快速内联直传并启动脱离租约的后台预热
 	req1Ctx, cancelReq1 := context.WithCancel(ctx)
@@ -1512,12 +1194,25 @@ func (s *summaryTestDriveTransport) InvalidateAccountDrive(accountID string) {
 	s.mu.Unlock()
 }
 
-// TestCase3UploadFailureSummaryMergeRegression 验证融合后的 Case 3 uploadFailureSummary 三处高危路径：
+// TestCase3UploadFailureSummaryMergeRegression 验证融合后的 Case 3 uploadFailureSummary 四处高危路径：
 // 1. 配额满 + 确定认证失效并发时，不得吞掉认证失效，且必须清理 Drive 缓存并确认账户认证失败；
 // 2. Lookup 阶段缺授权 + 内部取消经 lookupSummary.allAuthMissing() 正确回退，调用 replaceUploaded() 替换已缓存附件并触发页面 inlineOnPage；
-// 3. 并发上传后 bindOrCleanupInlineJobs 报错必须同时记入 summary，避免被并发的 storageQuotaExceeded 误判为 allQuotaExceeded 而静默吞错。
+// 3. 并发上传后 bindOrCleanupInlineJobs 报错必须同时记入 summary，避免被并发的 storageQuotaExceeded 误判为 allQuotaExceeded 而静默吞错；
+// 4. 非 DriveTransport 返回错误而不 panic。
 func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 	ctx := context.Background()
+	defaultSummaryRPC := func(tok, fld string) func(context.Context, RPCRequest) (*RPCResponse, error) {
+		return func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
+			switch req.Method {
+			case "GenerateAccessToken":
+				return jsonProtoOK(fmt.Sprintf("[%q]", tok)), nil
+			case "GetAppFolder":
+				return jsonProtoOK(fmt.Sprintf("[%q]", fld)), nil
+			default:
+				return jsonProtoOK(`[]`), nil
+			}
+		}
+	}
 
 	t.Run("quota exceeded plus auth failure keeps auth failure and invalidates drive cache", func(t *testing.T) {
 		quotaErr := &RPCError{
@@ -1553,27 +1248,7 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 		v1Entered := make(chan struct{})
 		releaseV1 := make(chan struct{})
 		transport := &summaryTestDriveTransport{
-			doRPC: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
-				switch req.Method {
-				case "GenerateAccessToken":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["fresh-tok"]`)),
-					}, nil
-				case "GetAppFolder":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["fresh-folder"]`)),
-					}, nil
-				}
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`[]`)),
-				}, nil
-			},
+			doRPC: defaultSummaryRPC("fresh-tok", "fresh-folder"),
 			uploadDrive: func(_ context.Context, _, _ string, req UploadRequest) (FileRef, error) {
 				if req.Name == "v1.mp4" {
 					close(v1Entered)
@@ -1586,13 +1261,7 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 			},
 		}
 
-		acc := &Account{
-			ID:      "acc-quota-auth",
-			Config:  AccountConfig{Enabled: true},
-			State:   AccountReady,
-			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
+		acc := newTestReadyAccount("acc-quota-auth")
 		pool := NewAccountPool([]*Account{acc}, 2)
 		var sessionChecked atomic.Int32
 		pool.SetSessionCheck(func(_ context.Context, _ *Account) error {
@@ -1661,17 +1330,10 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 						Message:    "OAuth error: unauthorized_client.",
 					}
 				case "CountTokens":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`[10]`)),
-					}, nil
+					return jsonProtoOK(`[10]`), nil
+				default:
+					return jsonProtoOK(`[]`), nil
 				}
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`[]`)),
-				}, nil
 			},
 			uploadDrive: func(_ context.Context, _, _ string, _ UploadRequest) (FileRef, error) {
 				t.Error("UploadDrive should not be called when lookup fails with unauthorized_client")
@@ -1683,21 +1345,14 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 		cachedPart := Part{InlineData: cachedImg, DisplayName: "cached.png"}
 		cachedKey := inlineMediaKeyOf(cachedPart)
 		dir := t.TempDir()
-		acc := &Account{
-			ID:          "acc-lookup-noauth-cancel",
-			Directory:   dir,
-			RuntimePath: filepath.Join(dir, runtimeStateName),
-			Config:      AccountConfig{Enabled: true},
-			State:       AccountReady,
-			Models:      []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime:     accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
+		acc := newTestReadyAccount("acc-lookup-noauth-cancel")
+		acc.Directory = dir
+		acc.RuntimePath = filepath.Join(dir, runtimeStateName)
 		pool := NewAccountPool([]*Account{acc}, 2)
 		if err := pool.bindInlineMediaAccount(ctx, acc, FileRef{ID: "cached-file-0", Name: "cached.png", MIME: cachedImg.MIME}, cachedKey, int64(len(cachedImg.Data))); err != nil {
 			t.Fatalf("bindInlineMediaAccount failed: %v", err)
 		}
-		client := NewClient(ClientOptions{Transport: transport})
-		service := NewPooledService(pool, client)
+		service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
 		mockRuntime := &mockPageUploaderRuntime{}
 		pageWorkers.Store(acc.ID, &NativeWorker{accountID: acc.ID, runtime: mockRuntime})
@@ -1737,27 +1392,7 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 	t.Run("bindOrCleanupInlineJobs error recorded in summary prevents quota fallback swallowing", func(t *testing.T) {
 		uploadedOK := make(chan struct{})
 		transport := &summaryTestDriveTransport{
-			doRPC: func(_ context.Context, req RPCRequest) (*RPCResponse, error) {
-				switch req.Method {
-				case "GenerateAccessToken":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["bind-tok"]`)),
-					}, nil
-				case "GetAppFolder":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["bind-folder"]`)),
-					}, nil
-				}
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`[]`)),
-				}, nil
-			},
+			doRPC: defaultSummaryRPC("bind-tok", "bind-folder"),
 			uploadDrive: func(_ context.Context, _, _ string, req UploadRequest) (FileRef, error) {
 				if req.Name == "v-ok-bind-conflict.mp4" {
 					close(uploadedOK)
@@ -1780,18 +1415,11 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 			runtime: accountRuntimeState{Resources: map[string]ResourceBinding{"owned-by-other": {Kind: "inline-media"}}},
 		}
 		dir := t.TempDir()
-		targetAcc := &Account{
-			ID:          "acc-bind-err",
-			Directory:   dir,
-			RuntimePath: filepath.Join(dir, runtimeStateName),
-			Config:      AccountConfig{Enabled: true},
-			State:       AccountReady,
-			Models:      []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime:     accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
+		targetAcc := newTestReadyAccount("acc-bind-err")
+		targetAcc.Directory = dir
+		targetAcc.RuntimePath = filepath.Join(dir, runtimeStateName)
 		pool := NewAccountPool([]*Account{otherAcc, targetAcc}, 2)
-		client := NewClient(ClientOptions{Transport: transport})
-		service := NewPooledService(pool, client)
+		service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 
 		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: targetAcc.ID, anyState: true})
 		if err != nil {
@@ -1823,36 +1451,8 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 	})
 
 	t.Run("non-DriveTransport returns error instead of panicking", func(t *testing.T) {
-		base := &testRPCTransport{
-			handler: func(req RPCRequest) (*RPCResponse, error) {
-				switch req.Method {
-				case "GenerateAccessToken":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["tok"]`)),
-					}, nil
-				case "GetAppFolder":
-					return &RPCResponse{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-						Body:       io.NopCloser(strings.NewReader(`["fld"]`)),
-					}, nil
-				}
-				return &RPCResponse{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{JSONProtobufContentType}},
-					Body:       io.NopCloser(strings.NewReader(`[]`)),
-				}, nil
-			},
-		}
-		acc := &Account{
-			ID:      "acc-no-drive-tr",
-			Config:  AccountConfig{Enabled: true},
-			State:   AccountReady,
-			Models:  []Model{{ID: "gemini-2.5-flash", Methods: []string{"generateContent"}}},
-			runtime: accountRuntimeState{Resources: make(map[string]ResourceBinding)},
-		}
+		base := newTestDriveRPC("tok", "fld", nil)
+		acc := newTestReadyAccount("acc-no-drive-tr")
 		pool := NewAccountPool([]*Account{acc}, 1)
 		service := NewPooledService(pool, NewClient(ClientOptions{Transport: base}))
 		lease, err := pool.AcquireFor(ctx, AccountSelection{AccountID: acc.ID, anyState: true})
