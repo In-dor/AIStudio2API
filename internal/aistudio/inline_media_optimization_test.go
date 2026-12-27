@@ -358,14 +358,20 @@ func TestClientDriveCachingAndNoAuthMemoization(t *testing.T) {
 		t.Errorf("expected InvalidateDriveCache to preserve DriveGranted, got %q", grantedAfterInvalidate)
 	}
 
-	// 3. 测试内存 markDriveFull 跟踪 authGeneration 并在代次变更或 TTL 到期后失效；持久化 DriveDenied 不随 authGeneration++ 失效
+	// 3. 测试内存 markDriveFull 跟踪 authGeneration 并在代次变更或 TTL 到期后失效（含 DriveFull()）；持久化 DriveDenied 不随 authGeneration++ 失效
 	pool.markDriveFull(acc)
+	if !pool.DriveFull() {
+		t.Fatalf("expected DriveFull() true after markDriveFull")
+	}
 	if unavail, quota := pool.driveUnavailableState(acc.ID, acc, time.Now()); !unavail || !quota {
 		t.Fatalf("driveUnavailableState(full) = (%v,%v), want (true,true)", unavail, quota)
 	}
 	pool.mu.Lock()
 	acc.authGeneration++
 	pool.mu.Unlock()
+	if pool.DriveFull() {
+		t.Errorf("expected authGeneration bump to invalidate DriveFull()")
+	}
 	if unavail, _ := pool.driveUnavailableState(acc.ID, acc, time.Now()); unavail {
 		t.Errorf("expected authGeneration bump to invalidate prior driveFull mark")
 	}
@@ -663,7 +669,7 @@ func TestCanDirectInlineMediaThreshold(t *testing.T) {
 		t.Errorf("tiny PDF with keepImages=true should need sync Drive upload")
 	}
 
-	// 3. RequestPrefersDrive（视频或总字节 > 15 MiB 优先选 Drive 账户）与 RequestDriveRequirement（仅看 200 MiB 硬限与 keepImages 非内联）
+	// 3. RequestPrefersDrive（视频或总字节 > 15 MiB 优先选 Drive 账户）与 RequestDriveRequirement（仅看 200 MiB 硬限与 keepImages 上游不接受内联的类型）
 	if RequestPrefersDrive(exact15mContents, false) {
 		t.Errorf("exact 15 MiB non-video should not prefer Drive")
 	}
@@ -676,8 +682,12 @@ func TestCanDirectInlineMediaThreshold(t *testing.T) {
 	if reqErr := RequestDriveRequirement(vidContents, false); reqErr != nil {
 		t.Errorf("<=200 MiB video with keepImages=false should not be a hard Drive requirement, got %v", reqErr)
 	}
-	if reqErr := RequestDriveRequirement(vidContents, true); reqErr == nil || !reqErr.InlineUnsupported {
-		t.Errorf("video with keepImages=true should require Drive with InlineUnsupported, got %v", reqErr)
+	if reqErr := RequestDriveRequirement(vidContents, true); reqErr != nil {
+		t.Errorf("<=200 MiB video with keepImages=true can fall back to inline in v0.4.3, got %v", reqErr)
+	}
+	zipContents := []Content{{Role: RoleUser, Parts: []Part{{InlineData: NewBlob("application/zip", []byte("PK")), DisplayName: "archive.zip"}}}}
+	if reqErr := RequestDriveRequirement(zipContents, true); reqErr == nil || reqErr.DriveOnlyMIME != "application/zip" {
+		t.Errorf("application/zip with keepImages=true should require Drive with DriveOnlyMIME, got %v", reqErr)
 	}
 	if RequestPrefersDrive(bigImgContents, true) {
 		t.Errorf("image/png with keepImages=true should be skipped in RequestPrefersDrive")
@@ -1337,8 +1347,12 @@ func TestCase3UploadFailureSummaryMergeRegression(t *testing.T) {
 		acc.Directory = dir
 		acc.RuntimePath = filepath.Join(dir, runtimeStateName)
 		pool := NewAccountPool([]*Account{acc}, 2)
-		if err := pool.bindInlineMediaAccount(ctx, acc, FileRef{ID: "cached-file-0", Name: "cached.png", MIME: cachedImg.MIME}, cachedKey, int64(len(cachedImg.Data))); err != nil {
-			t.Fatalf("bindInlineMediaAccount failed: %v", err)
+		if err := pool.bindInlineMediaBatchAccount(ctx, acc, []inlineMediaBinding{{
+			file: FileRef{ID: "cached-file-0", Name: "cached.png", MIME: cachedImg.MIME},
+			key:  cachedKey,
+			size: int64(len(cachedImg.Data)),
+		}}); err != nil {
+			t.Fatalf("bindInlineMediaBatchAccount failed: %v", err)
 		}
 		service := NewPooledService(pool, NewClient(ClientOptions{Transport: transport}))
 

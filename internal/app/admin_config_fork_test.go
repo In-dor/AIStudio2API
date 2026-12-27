@@ -132,10 +132,10 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	service.pooled = pooled
 	admin := newRuntimeAdmin(ctx, pool, store, service, requests, nil, nil, config.Default())
 
-	makeVideoContents := func(payload string) []aistudio.Content {
+	makeDriveOnlyContents := func(payload string) []aistudio.Content {
 		return []aistudio.Content{{
 			Role:  aistudio.RoleUser,
-			Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("video/mp4", []byte(payload))}},
+			Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("application/octet-stream", []byte(payload))}},
 		}}
 	}
 	acquireLeaseFor := func(accountID string) *aistudio.AccountLease {
@@ -170,7 +170,7 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 
 	// 0. 先让另一账户 other 上传成功以持久化 DriveGranted，验证恢复 account 不会误清其他账户的 DriveGranted
 	otherLease := acquireLeaseFor(other.ID)
-	_, otherCopies, err := pooled.UploadInlineMediaToLease(ctx, otherLease, makeVideoContents("video-other"), nil, true)
+	_, otherCopies, err := pooled.UploadInlineMediaToLease(ctx, otherLease, makeDriveOnlyContents("blob-other"), nil, true)
 	if err != nil {
 		t.Fatalf("seed upload on other account failed: %v", err)
 	}
@@ -189,8 +189,8 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	deny.Store(true)
 	lease := acquireLeaseFor(account.ID)
 	var driveRequired *aistudio.InlineMediaDriveRequiredError
-	if _, _, err := pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-1"), nil, true); !errors.As(err, &driveRequired) {
-		t.Fatalf("first UploadInlineMediaToLease err = %v, want InlineMediaDriveRequiredError", err)
+	if _, _, err := pooled.UploadInlineMediaToLease(ctx, lease, makeDriveOnlyContents("blob-1"), nil, true); !errors.As(err, &driveRequired) || driveRequired.DriveOnlyMIME != "application/octet-stream" {
+		t.Fatalf("first UploadInlineMediaToLease err = %v, want InlineMediaDriveRequiredError(DriveOnlyMIME=application/octet-stream)", err)
 	}
 	callsAfterFirst := transport.rpcCalls.Load()
 	if callsAfterFirst <= callsBeforeFirst {
@@ -201,8 +201,9 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	}
 
 	// 2. 恢复前第二次上传命中持久化的 DriveDenied，不再请求上游 RPC
-	if _, _, err := pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-1"), nil, true); !errors.As(err, &driveRequired) {
-		t.Fatalf("second UploadInlineMediaToLease err = %v, want cached InlineMediaDriveRequiredError", err)
+	driveRequired = nil
+	if _, _, err := pooled.UploadInlineMediaToLease(ctx, lease, makeDriveOnlyContents("blob-1"), nil, true); !errors.As(err, &driveRequired) || driveRequired.DriveOnlyMIME != "application/octet-stream" {
+		t.Fatalf("second UploadInlineMediaToLease err = %v, want cached InlineMediaDriveRequiredError(DriveOnlyMIME=application/octet-stream)", err)
 	}
 	if got := transport.rpcCalls.Load(); got != callsAfterFirst {
 		t.Fatalf("rpc calls on cached DriveDenied attempt = %d, want %d", got, callsAfterFirst)
@@ -223,7 +224,7 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 		t.Fatalf("other persisted drive after restoring account = %q, want %q", got, aistudio.DriveGranted)
 	}
 	lease = acquireLeaseFor(account.ID)
-	_, copies, err := pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-1"), nil, true)
+	_, copies, err := pooled.UploadInlineMediaToLease(ctx, lease, makeDriveOnlyContents("blob-1"), nil, true)
 	if err != nil {
 		t.Fatalf("UploadInlineMediaToLease after restore #1 failed: %v", err)
 	}
@@ -242,7 +243,7 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 	}
 
 	// 4. 未再次恢复前上传新附件，命中客户端 Drive token/folder 缓存，不新增上游 RPC
-	_, copies, err = pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-2"), nil, true)
+	_, copies, err = pooled.UploadInlineMediaToLease(ctx, lease, makeDriveOnlyContents("blob-2"), nil, true)
 	if err != nil {
 		t.Fatalf("UploadInlineMediaToLease with cached token/folder failed: %v", err)
 	}
@@ -271,7 +272,7 @@ func TestRestoreAccountInvalidatesDriveCache(t *testing.T) {
 		t.Fatalf("other persisted drive after restore #2 = %q, want %q", got, aistudio.DriveGranted)
 	}
 	lease = acquireLeaseFor(account.ID)
-	_, copies, err = pooled.UploadInlineMediaToLease(ctx, lease, makeVideoContents("video-3"), nil, true)
+	_, copies, err = pooled.UploadInlineMediaToLease(ctx, lease, makeDriveOnlyContents("blob-3"), nil, true)
 	if err != nil {
 		t.Fatalf("UploadInlineMediaToLease after restore #2 failed: %v", err)
 	}
@@ -482,8 +483,12 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 		Role:  aistudio.RoleUser,
 		Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("video/mp4", []byte("small-video-payload"))}},
 	}}
+	smallOctet := []aistudio.Content{{
+		Role:  aistudio.RoleUser,
+		Parts: []aistudio.Part{{InlineData: aistudio.NewBlob("application/octet-stream", []byte("small-octet-payload"))}},
+	}}
 
-	// 通过真实上传绑定把四类测试附件登记到 accCached 缓存中
+	// 通过真实上传绑定把测试附件登记到 accCached 缓存中
 	lease, err := pool.AcquireFor(ctx, aistudio.AccountSelection{
 		AccountID: accCached.ID,
 		ModelID:   model.ID,
@@ -501,6 +506,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 		{"boundaryPDF", boundaryPDF, true},
 		{"largeImg", largeImg, false},
 		{"smallVideo", smallVideo, true},
+		{"smallOctet", smallOctet, true},
 	} {
 		if _, copies, err := pooled.UploadInlineMediaToLease(ctx, lease, seed.contents, nil, seed.keepImages); err != nil {
 			t.Fatalf("seed upload %s failed: %v", seed.name, err)
@@ -572,7 +578,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			_, totalBytes := inlineMediaInput(tc.contents)
 			video := hasInlineVideo(tc.contents)
 			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
-			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, false, video, totalBytes)
+			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, "", video, totalBytes)
 			if len(sel.PreferredAccountIDs) != 0 || sel.PreferIdlePage {
 				t.Fatalf("round-robin PreferredAccountIDs=%v PreferIdlePage=%v, want empty and false", sel.PreferredAccountIDs, sel.PreferIdlePage)
 			}
@@ -595,7 +601,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			_, totalBytes := inlineMediaInput(tc.contents)
 			video := hasInlineVideo(tc.contents)
 			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
-			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, false, video, totalBytes)
+			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, "", video, totalBytes)
 			if !reflect.DeepEqual(sel.PreferredAccountIDs, []string{accCached.ID}) {
 				t.Fatalf("PreferredAccountIDs = %v, want [%s]", sel.PreferredAccountIDs, accCached.ID)
 			}
@@ -611,8 +617,8 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			if (driveRequired != nil) != tc.wantDriveRequired {
 				t.Fatalf("driveRequired = %v, want non-nil=%v", driveRequired, tc.wantDriveRequired)
 			}
-			if driveRequired != nil && driveRequired.InlineUnsupported {
-				t.Fatalf("non-interaction >200MiB driveRequired.InlineUnsupported = true, want false")
+			if driveRequired != nil && driveRequired.DriveOnlyMIME != "" {
+				t.Fatalf("non-interaction >200MiB driveRequired.DriveOnlyMIME = %q, want empty", driveRequired.DriveOnlyMIME)
 			}
 		})
 	}
@@ -624,7 +630,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			_, totalBytes := inlineMediaInput(tc.contents)
 			video := hasInlineVideo(tc.contents)
 			sel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
-			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, false, video, totalBytes)
+			driveRequired := service.applyInlineMediaSelection(ctx, &sel, tc.contents, model.ID, false, true, "", video, totalBytes)
 			if tc.wantFillFirstSticky {
 				if !reflect.DeepEqual(sel.PreferredAccountIDs, []string{accCached.ID}) || !sel.PreferIdlePage {
 					t.Fatalf("fill-first PreferredAccountIDs=%v PreferIdlePage=%v, want [%s] and true", sel.PreferredAccountIDs, sel.PreferIdlePage, accCached.ID)
@@ -637,43 +643,67 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 			}
 		})
 	}
-	// fill-first + Interaction 模型非图片小附件需要同步 Drive 上传 -> 设置 PreferredAccountIDs 与 PreferIdlePage=true
+	// fill-first + Interaction 模型小 PDF：Drive 可用时仍需同步上传（设 PreferredAccountIDs 与 PreferIdlePage=true），但无 Drive 时可内联回退（driveRequired=nil）
 	_, smallPDFBytes := inlineMediaInput(smallPDF)
-	fillInterSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
-	if err := service.applyInlineMediaSelection(ctx, &fillInterSel, smallPDF, interactionModel.ID, false, true, false, false, smallPDFBytes); err == nil || !err.InlineUnsupported {
-		t.Fatalf("fill-first interaction smallPDF driveRequired = %+v, want non-nil InlineUnsupported", err)
+	fillInterPDFSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
+	if err := service.applyInlineMediaSelection(ctx, &fillInterPDFSel, smallPDF, interactionModel.ID, false, true, "", false, smallPDFBytes); err != nil {
+		t.Fatalf("fill-first interaction smallPDF driveRequired = %+v, want nil", err)
 	}
-	if !reflect.DeepEqual(fillInterSel.PreferredAccountIDs, []string{accCached.ID}) || !fillInterSel.PreferIdlePage {
-		t.Fatalf("fill-first interaction smallPDF selection = %+v, want PreferredAccountIDs=[%s] PreferIdlePage=true", fillInterSel, accCached.ID)
+	if fillInterPDFSel.RequireDrive || fillInterPDFSel.RequireInteractionDrive {
+		t.Fatalf("fill-first interaction smallPDF selection = %+v, want RequireDrive=false RequireInteractionDrive=false", fillInterPDFSel)
+	}
+	if !reflect.DeepEqual(fillInterPDFSel.PreferredAccountIDs, []string{accCached.ID}) || !fillInterPDFSel.PreferIdlePage {
+		t.Fatalf("fill-first interaction smallPDF selection = %+v, want PreferredAccountIDs=[%s] PreferIdlePage=true", fillInterPDFSel, accCached.ID)
+	}
+	// fill-first + Interaction 模型不支持内联的类型（application/octet-stream）-> 返回 DriveOnlyMIME 并设置 RequireInteractionDrive 与粘性
+	_, smallOctetBytes := inlineMediaInput(smallOctet)
+	fillInterOctetSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
+	if err := service.applyInlineMediaSelection(ctx, &fillInterOctetSel, smallOctet, interactionModel.ID, false, true, "", false, smallOctetBytes); err == nil || err.DriveOnlyMIME != "application/octet-stream" {
+		t.Fatalf("fill-first interaction smallOctet driveRequired = %+v, want DriveOnlyMIME=application/octet-stream", err)
+	}
+	if !fillInterOctetSel.RequireInteractionDrive || !reflect.DeepEqual(fillInterOctetSel.PreferredAccountIDs, []string{accCached.ID}) || !fillInterOctetSel.PreferIdlePage {
+		t.Fatalf("fill-first interaction smallOctet selection = %+v, want RequireInteractionDrive=true PreferredAccountIDs=[%s] PreferIdlePage=true", fillInterOctetSel, accCached.ID)
 	}
 
-	// copyFiles=true 时强制设置 RequireDrive 且不设置粘性，即使在 round-robin-sticky 模式下
+	// copyResourceID 非空时设置 CopyResourceID 且不设置粘性、不误设 RequireDrive，即使在 round-robin-sticky 模式下
 	pool.SetRoutingStrategy("round-robin-sticky")
 	copySel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent"}
-	if got := service.applyInlineMediaSelection(ctx, &copySel, smallPDF, model.ID, false, false, true, false, smallPDFBytes); got != nil {
-		t.Fatalf("copyFiles=true with unbound=false returned driveRequired = %v, want nil", got)
+	if got := service.applyInlineMediaSelection(ctx, &copySel, smallPDF, model.ID, false, false, "drive-file-src", false, smallPDFBytes); got != nil {
+		t.Fatalf("copyResourceID non-empty with unbound=false returned driveRequired = %v, want nil", got)
 	}
-	if len(copySel.PreferredAccountIDs) != 0 || !copySel.RequireDrive || copySel.RequireInteractionDrive || copySel.PreferDrive {
-		t.Fatalf("copyFiles=true selection = %+v, want empty PreferredAccountIDs RequireDrive=true RequireInteractionDrive=false PreferDrive=false", copySel)
+	if len(copySel.PreferredAccountIDs) != 0 || copySel.CopyResourceID != "drive-file-src" || copySel.RequireDrive || copySel.RequireInteractionDrive || copySel.PreferDrive {
+		t.Fatalf("copyResourceID selection = %+v, want empty PreferredAccountIDs CopyResourceID=drive-file-src RequireDrive=false RequireInteractionDrive=false PreferDrive=false", copySel)
 	}
 
-	// Interaction 模型携带非图片小附件时设置 RequireInteractionDrive 且返回 InlineUnsupported 错误，不误设 RequireDrive
+	// Interaction 模型携带小 PDF 时无 Drive 可内联回退（driveRequired=nil，不设 RequireInteractionDrive），但仍命中缓存粘性
 	interPDFSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
-	interDriveErr := service.applyInlineMediaSelection(ctx, &interPDFSel, smallPDF, interactionModel.ID, false, true, false, false, smallPDFBytes)
-	if interDriveErr == nil || !interDriveErr.InlineUnsupported {
-		t.Fatalf("interaction model smallPDF driveRequired = %+v, want non-nil with InlineUnsupported=true", interDriveErr)
+	if interPDFErr := service.applyInlineMediaSelection(ctx, &interPDFSel, smallPDF, interactionModel.ID, false, true, "", false, smallPDFBytes); interPDFErr != nil {
+		t.Fatalf("interaction model smallPDF driveRequired = %+v, want nil", interPDFErr)
 	}
-	if interPDFSel.RequireDrive || !interPDFSel.RequireInteractionDrive || !interPDFSel.PreferIdlePage {
-		t.Fatalf("interaction model smallPDF selection = %+v, want RequireDrive=false RequireInteractionDrive=true PreferIdlePage=true", interPDFSel)
+	if interPDFSel.RequireDrive || interPDFSel.RequireInteractionDrive || !interPDFSel.PreferIdlePage {
+		t.Fatalf("interaction model smallPDF selection = %+v, want RequireDrive=false RequireInteractionDrive=false PreferIdlePage=true", interPDFSel)
 	}
 	if !reflect.DeepEqual(interPDFSel.PreferredAccountIDs, []string{accCached.ID}) {
 		t.Fatalf("interaction model smallPDF PreferredAccountIDs = %v, want [%s]", interPDFSel.PreferredAccountIDs, accCached.ID)
 	}
 
+	// Interaction 模型携带不支持内联的类型（application/octet-stream）时设置 RequireInteractionDrive 且返回 DriveOnlyMIME，不误设 RequireDrive
+	interOctetSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
+	interDriveErr := service.applyInlineMediaSelection(ctx, &interOctetSel, smallOctet, interactionModel.ID, false, true, "", false, smallOctetBytes)
+	if interDriveErr == nil || interDriveErr.DriveOnlyMIME != "application/octet-stream" {
+		t.Fatalf("interaction model smallOctet driveRequired = %+v, want non-nil with DriveOnlyMIME=application/octet-stream", interDriveErr)
+	}
+	if interOctetSel.RequireDrive || !interOctetSel.RequireInteractionDrive || !interOctetSel.PreferIdlePage {
+		t.Fatalf("interaction model smallOctet selection = %+v, want RequireDrive=false RequireInteractionDrive=true PreferIdlePage=true", interOctetSel)
+	}
+	if !reflect.DeepEqual(interOctetSel.PreferredAccountIDs, []string{accCached.ID}) {
+		t.Fatalf("interaction model smallOctet PreferredAccountIDs = %v, want [%s]", interOctetSel.PreferredAccountIDs, accCached.ID)
+	}
+
 	// Interaction 模型仅携带内联图片时不要求 Drive
 	_, smallImgBytes := inlineMediaInput(smallImg)
 	interImgSel := aistudio.AccountSelection{ModelID: interactionModel.ID, Method: "generateContent"}
-	if got := service.applyInlineMediaSelection(ctx, &interImgSel, smallImg, interactionModel.ID, false, true, false, false, smallImgBytes); got != nil {
+	if got := service.applyInlineMediaSelection(ctx, &interImgSel, smallImg, interactionModel.ID, false, true, "", false, smallImgBytes); got != nil {
 		t.Fatalf("interaction model smallImg driveRequired = %v, want nil", got)
 	}
 	if interImgSel.RequireDrive || interImgSel.RequireInteractionDrive || interImgSel.PreferDrive {
@@ -683,7 +713,7 @@ func TestRoundRobinInlineMediaStickySelection(t *testing.T) {
 	// Build 通道不启用 Drive 内联附件粘性与 Drive 约束
 	buildSel := aistudio.AccountSelection{ModelID: model.ID, Method: "generateContent", Channel: aistudio.ChannelBuild}
 	_, largeBytes := inlineMediaInput(largeImg)
-	if got := service.applyInlineMediaSelection(ctx, &buildSel, largeImg, model.ID, false, true, false, false, largeBytes); got != nil {
+	if got := service.applyInlineMediaSelection(ctx, &buildSel, largeImg, model.ID, false, true, "", false, largeBytes); got != nil {
 		t.Fatalf("ChannelBuild returned driveRequired = %v, want nil", got)
 	}
 	if len(buildSel.PreferredAccountIDs) != 0 || buildSel.PreferDrive || buildSel.RequireDrive || buildSel.RequireInteractionDrive {

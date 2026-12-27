@@ -352,7 +352,6 @@ func boolField(key string, field func(*Config) *bool) configField {
 	}
 }
 
-// intField 返回正整数配置键的读写方式
 func intField(key string, field func(*Config) *int) configField {
 	return configField{
 		key: key,
