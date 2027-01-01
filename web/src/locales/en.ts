@@ -297,8 +297,10 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.remoteSource': 'Account source',
   'accounts.remoteAddress': 'Instance address',
   'accounts.remoteAddressHelp':
-    '127.0.0.1 only works on the device that opened this page; to run the command on another computer, enter the HTTPS address of the instance',
-  'accounts.remoteHttpsAddress': 'Addresses outside this device need HTTPS',
+    '127.0.0.1 only works on the device that opened this page; on another computer, enter the instance address on the local network or over HTTPS',
+  'accounts.remoteHttpsAddress': 'Public addresses need HTTPS',
+  'accounts.remoteListen':
+    'The service only listens on this device, so other computers cannot connect; set the listen address to {address} in Settings, then restart the app',
   'accounts.remoteSystem': 'Computer that runs the command',
   'accounts.remoteWindows': 'Windows',
   'accounts.remoteUnix': 'macOS / Linux',
@@ -370,6 +372,7 @@ export const messages: Record<TranslationKey, string> = {
   'logs.waiting': 'Waiting for logs…',
   'logs.search': 'Search logs',
   'logs.running': 'Running',
+  'logs.countTokens': 'Token count',
   'logs.tools': 'Tool calls',
   'logs.toolsShort': 'Tool calls',
   'logs.loadOlder': 'Load older logs ({count})',
@@ -510,6 +513,7 @@ export const messages: Record<TranslationKey, string> = {
   'logs.field.cause': 'Failure type',
   'logs.field.trigger': 'Trigger',
   'logs.trigger.idle_reclaim': 'Idle reclamation',
+  'logs.trigger.account_unusable': 'Account unavailable',
   'logs.trigger.scale_up': 'On-demand scale-out',
   'logs.trigger.replace': 'On-demand replacement',
   'logs.switches': 'Account switches',
@@ -722,7 +726,10 @@ export const messages: Record<TranslationKey, string> = {
   'models.channels': 'Channels',
   'models.accounts': 'Accounts',
   'models.accountsHelp':
-    'Automatic account selection uses only these accounts. Leave empty to use every account',
+    'Automatic account selection uses only these accounts. Leave empty to use every account that can call the model',
+  'models.accountPlan': 'Needs {plan}',
+  'models.accountPlanHelp':
+    'The account’s plan can’t call this model, so account selection skips it',
   'models.accountsSaved': 'Accounts saved and in effect',
   'models.channelAll': 'All channels',
   'models.channelSaved': 'Channel saved and in effect',
@@ -1153,10 +1160,18 @@ export const messages: Record<TranslationKey, string> = {
   'pg.streamConnecting': 'Connecting to server...',
   'pg.streamLive': 'Stream is live',
   'pg.streamStart': 'Start new stream',
+  'pg.streamDropped': 'Stream ended: {reason}',
+  'pg.streamLost': 'AI Studio lost the session',
+  'pg.streamTimeLimit': 'session time limit reached',
+  'pg.streamClosed': 'AI Studio closed the session',
+  'pg.streamOffline': 'service connection lost',
+  'pg.streamRestart': 'Use the mic, camera, or a message to restart',
+  'pg.streamRestartMic': 'Turn on the mic to restart',
   'pg.disconnect': 'Disconnect',
   'pg.microphone': 'Microphone',
   'pg.stopTabForMic': 'Stop sharing audio from tab to use microphone',
   'pg.startCamera': 'Start camera sharing',
+  'pg.switchCamera': 'Switch camera',
   'pg.stopCamera': 'Stop camera sharing',
   'pg.microphoneOpenFailed':
     'Failed to open the microphone. Check permissions in the browser and try again.',
@@ -2384,6 +2399,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepOfficial': '32768 (same as AI Studio)',
   'settings.outputContinuationStepPresets': 'Choose a preset',
   'settings.youtubeLinksHelp': 'Send YouTube links in user message text to the model as video',
+  'settings.youtubeLinksProcessing': 'Video processing',
+  'settings.youtubeLinksProcessingHelp':
+    '"Same as AI Studio" reads videos the way the selected model does by default in AI Studio. "Agentic" lets the model pick the segments it needs for the question, which uses fewer tokens on long videos but may take longer to answer',
+  'settings.youtubeLinksProcessingDefault': 'Same as AI Studio',
+  'settings.youtubeLinksProcessingAgentic': 'Agentic (when the model supports it)',
   'settings.initTimeoutHelp': 'Maximum WAA initialization time per account.',
   'settings.requestTimeoutHelp':
     'Longest time upstream may send no data, counted from the start of the request until the first data too. Requests that upstream is still streaming have no total time limit.',
@@ -2404,7 +2424,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Wait in seconds',
   'settings.firstEventHedgeUnit': 'seconds',
   'settings.firstEventHedgeAutoHint':
-    'Each model and channel waits for its first-token p95 over the last 24 hours; no hedge with fewer than 20 requests',
+    'Each model and channel waits for its first-token p95 over the last 24 hours, or over its latest 20 requests when there were fewer; no hedge until it has 20 requests',
   'settings.firstEventHedgeCustomHint':
     'For reference, {model} first-token p95 over the last 24 hours: {seconds} s',
   'settings.firstEventHedgeModels': 'Models to hedge',
@@ -2490,7 +2510,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.daysAgo': '{n} d ago',
   'usage.requests': 'Requests',
   'usage.requestsHelp':
-    'Public API requests finished in the range; succeeded includes tool calls, output limits and upstream stops',
+    'Public API requests finished in the range, excluding requests that only count tokens; succeeded includes tool calls, output limits and upstream stops',
   'usage.succeeded': 'Succeeded',
   'usage.failed': 'Failed',
   'usage.canceled': 'Canceled',
@@ -2556,7 +2576,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': 'Request records',
   'usage.recordsCount': '{count} records, newest first',
   'usage.recordsCountOne': '{count} record, newest first',
-  'usage.recordsSearch': 'Search request ID or error',
+  'usage.recordsSearch': 'Search email, model, request ID or error',
   'usage.recordsAllStatus': 'All status codes',
   'usage.export': 'Export CSV',
   'usage.columns': 'Columns',

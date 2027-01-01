@@ -149,12 +149,12 @@ type runtimeManager struct {
 	apiKey atomic.Pointer[apiKeySnapshot]
 	// egressProxyVal 是管理进程访问外网使用的默认代理，为空时回退系统代理，保存 PROXY 后立即替换
 	egressProxyVal atomic.Pointer[string]
+	ledger         *requestdb.Store
+	prompts        *promptdb.Store
+	states         api.StateStore
+	logs           *logOutput
 	// browserSem 限制同时运行的交互远程浏览器数量，容量为 maxInteractiveBrowsers
 	browserSem chan struct{}
-	ledger     *requestdb.Store
-	prompts    *promptdb.Store
-	states     api.StateStore
-	logs       *logOutput
 }
 
 func newRuntimeManager(

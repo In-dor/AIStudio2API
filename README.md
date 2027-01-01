@@ -90,7 +90,7 @@
 - **视频生成**: 视频长任务与图片转视频由 Gemini Omni 生成；Gemini Omni 通过四套生成接口接收文本、图片与视频输入，输出文本与 MP4 视频
 - **Deep Research**: Pro 与 Ultra 账户可通过四套生成接口与 Interactions 的 `agent` 字段调用 Deep Research，输出研究过程、带引用的报告与图表
 - **决策模型**: `gemini-decision-1` 经 `/v1beta/decisions` 对同一份输入一次回答多个是非、单选与评分问题，返回校准后的概率与置信度；输入可以是文本、图片、音频、视频与 PDF，只计输入 token；这个模型在 AI Studio 官网中隐藏，官网选中后只显示示例应用，本服务可以直接使用
-- **YouTube 输入**: YouTube 视频 URL 作为外部视频附件读取；开启 `YOUTUBE_LINKS` 后，消息文本中的 YouTube 链接同样作为视频读取
+- **YouTube 输入**: YouTube 视频 URL 作为外部视频附件读取；开启 `YOUTUBE_LINKS` 后，消息文本中的 YouTube 链接同样作为视频读取，可选择与官网相同的处理方式或 Agentic 处理
 - **视频理解设置**: Gemini 与 Interactions 支持逐视频的起止时间、0–24 FPS 范围内的正数采样率和静态/Agentic 处理；Agentic 返回服务端处理步骤并支持历史续接
 - **智能模型切换**: 从 AI Studio 实时发现模型并按 `model` 字段路由；开启 `DISCOVER_HIDDEN_MODELS` 后，AI Studio 官网尚未公开的模型在确认账户能用后也会加入模型列表；在“模型目录”中可逐个选择模型是否在 API 中显示
 - **Google 工具**: 支持 Search、Image Search、URL Context、Code Execution 和 Maps
@@ -273,9 +273,10 @@ cd aistudio2api-$version-android-arm64
 ./aistudio2api
 ```
 
-- 在手机浏览器中打开 `http://127.0.0.1:2048`；执行 `termux-wake-lock` 后服务在锁屏时继续运行
-- 切到其他应用后手机系统可能暂停 Termux，页面没有回应；在手机的电池或应用设置中允许 Termux 在后台运行
-- 添加账户用“粘贴 Cookie”，或把电脑上的 `auth/<Google 邮箱>/` 复制到程序目录的 `auth/` 后重新启动程序；浏览器登录与 Camoufox 后端没有安卓版
+- 在手机浏览器中打开 `http://127.0.0.1:2048`
+- 切到其他应用或锁屏后手机系统可能暂停 Termux，页面与请求没有回应；在手机的电池或应用设置中允许 Termux 在后台运行（例如“完全允许后台行为”），锁屏时使用再执行 `termux-wake-lock`
+- 添加账户用“粘贴 Cookie”，或在同一局域网的电脑上“远程添加”：先在服务配置中把监听地址改为 `0.0.0.0:2048` 并重新启动程序，实例地址填手机的局域网地址；也可以把电脑上的 `auth/<Google 邮箱>/` 复制到程序目录的 `auth/` 后重新启动程序
+- 浏览器登录与 Camoufox 后端没有安卓版
 
 从源码构建的步骤见 [开发与贡献](docs/development.md#1-环境首次配置与启动)。
 
@@ -344,6 +345,7 @@ Windows 桌面版在命令行中运行以下命令时写作 `cmd /c start /wait 
 `aistudio2api setup --remote https://<远程实例>`：向远程实例添加账户。
 
 - 在远程实例的账户页点击“远程添加”，对话框给出完整命令，一键复制后在能登录 Google 的电脑上运行：Windows 为 `cmd /c start /wait aistudio2api.exe setup --remote <地址> --token <令牌>`，其他系统为 `./aistudio2api setup --remote <地址> --token <令牌>`
+- 远程实例在本机或同一局域网时，地址可以是 `http://<IP>:<端口>`，其他地址使用 HTTPS
 - 账户来源可选“该电脑 Chrome 中的账户”或“在新窗口登录”（命令带 `--login`）
 - 省略 `--token` 时运行后从标准输入读取令牌
 - 对话框打开期间沿用仍有效的令牌，令牌到期时自动换新；点击“换一个令牌”立即换新，旧令牌随即失效
@@ -745,6 +747,7 @@ cp .env.example .env
 | `FAKE_STREAM` | `false` | 流式请求先按非流式取得完整结果再按流式格式输出，中途失败时换号重发，等待期间照常发送心跳 |
 | `OUTPUT_CONTINUATION_STEP` | `32768` | 自动续写模型每轮最多输出的 token 数，1 到 1048576，默认与官网相同 |
 | `YOUTUBE_LINKS` | `false` | 用户消息文本中的 YouTube 链接作为视频发送给模型，并从文本中移除 |
+| `YOUTUBE_LINKS_PROCESSING` | `default` | YouTube 链接转换出的视频的处理方式：`default` 与官网相同，`agentic` 在支持的模型上由模型按问题挑选片段来看，长视频用的 token 较少 |
 | `FILE_SHARING` | `false` | 允许把上传的文件与生成的视频设为“知道链接的任何人可查看” |
 | `FILE_SHARING_UPLOADS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的上传也分享 |
 | `FILE_SHARING_VIDEOS` | `true` | `FILE_SHARING=true` 时没有指定 `share` 的视频任务也分享结果视频 |
@@ -790,10 +793,10 @@ cp .env.example .env
 - `FIRST_EVENT_HEDGE`：
   - 备用请求优先用其他账户，没有时用原账户的空闲槽位；先出首字的一方继续，另一方取消
   - 备用请求同样计入账户额度
-  - `auto` 按各模型与通道近 24 小时首字等待的 p95，请求少于 20 次的模型与通道不发起
+  - `auto` 按各模型与通道近 24 小时首字等待的 p95，不足 20 次时取最近 20 次，总共不到 20 次的模型与通道不发起
   - 正整数为等待秒数，设置页选自定义时填入请求最多的模型的近期 p95
 - `FIRST_EVENT_TIMEOUT`：
-  - 每次尝试从取得账户起独立计时，收到首个语义事件即停止；到时取消这次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账户，没有可换账户时返回 504
+  - 每次尝试从取得账户起独立计时，收到首个语义事件即停止；到时取消这次尝试并换号，计入 `MAX_ACCOUNT_SWITCHES`、不冷却账户，没有可换账户时返回 504；声明 MCP 服务器的请求已发往上游时不换号，直接返回 504，以免工具执行两次
   - 与 `FIRST_EVENT_HEDGE` 同开时原请求与备用请求各自计时，建议大于对冲等待秒数；排除后台请求与 agent 后台任务，慢思考请求的首字可能需要几分钟
 - `WAA_BACKEND`：
   - `spidermonkey` 在服务进程内的 SpiderMonkey 中运行 WAA，不下载也不启动 Camoufox；`camoufox` 在 Camoufox 页面运行 WAA

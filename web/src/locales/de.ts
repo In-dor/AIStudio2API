@@ -301,8 +301,10 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.remoteSource': 'Kontoquelle',
   'accounts.remoteAddress': 'Adresse der Instanz',
   'accounts.remoteAddressHelp':
-    '127.0.0.1 gilt nur auf dem Gerät, das diese Seite geöffnet hat; um den Befehl auf einem anderen Computer auszuführen, die HTTPS-Adresse der Instanz eingeben',
-  'accounts.remoteHttpsAddress': 'Adressen außerhalb dieses Geräts brauchen HTTPS',
+    '127.0.0.1 gilt nur auf dem Gerät, das diese Seite geöffnet hat; auf einem anderen Computer die lokale Netzwerkadresse oder HTTPS-Adresse der Instanz eingeben',
+  'accounts.remoteHttpsAddress': 'Öffentliche Adressen brauchen HTTPS',
+  'accounts.remoteListen':
+    'Der Dienst ist nur auf diesem Gerät erreichbar, andere Computer können sich nicht verbinden; in den Einstellungen die Listen-Adresse auf {address} setzen und die App neu starten',
   'accounts.remoteSystem': 'Computer, der den Befehl ausführt',
   'accounts.remoteWindows': 'Windows',
   'accounts.remoteUnix': 'macOS / Linux',
@@ -376,6 +378,7 @@ export const messages: Record<TranslationKey, string> = {
   'logs.waiting': 'Warten auf Protokolle…',
   'logs.search': 'Protokolle durchsuchen',
   'logs.running': 'Läuft',
+  'logs.countTokens': 'Tokenzahl',
   'logs.tools': 'Toolaufrufe',
   'logs.toolsShort': 'Tools',
   'logs.loadOlder': 'Ältere Protokolle laden ({count})',
@@ -516,6 +519,7 @@ export const messages: Record<TranslationKey, string> = {
   'logs.field.cause': 'Fehlerart',
   'logs.field.trigger': 'Anlass',
   'logs.trigger.idle_reclaim': 'Leerlaufbereinigung',
+  'logs.trigger.account_unusable': 'Konto nicht verfügbar',
   'logs.trigger.scale_up': 'Bedarfsskalierung',
   'logs.trigger.replace': 'Bedarfsaustausch',
   'logs.switches': 'Kontowechsel',
@@ -729,7 +733,10 @@ export const messages: Record<TranslationKey, string> = {
   'models.channels': 'Kanäle',
   'models.accounts': 'Konten',
   'models.accountsHelp':
-    'Die automatische Kontoauswahl verwendet nur diese Konten. Ohne Auswahl sind alle Konten verfügbar',
+    'Die automatische Kontoauswahl verwendet nur diese Konten. Ohne Auswahl werden alle Konten verwendet, die das Modell aufrufen können',
+  'models.accountPlan': '{plan} erforderlich',
+  'models.accountPlanHelp':
+    'Mit dem Abo dieses Kontos ist das Modell nicht verfügbar; die Kontoauswahl überspringt es',
   'models.accountsSaved': 'Konten gespeichert und aktiv',
   'models.channelAll': 'Alle Kanäle',
   'models.channelSaved': 'Kanal gespeichert und aktiv',
@@ -1170,10 +1177,18 @@ export const messages: Record<TranslationKey, string> = {
   'pg.streamConnecting': 'Verbindung zum Server wird hergestellt...',
   'pg.streamLive': 'Stream ist live',
   'pg.streamStart': 'Neuen Stream starten',
+  'pg.streamDropped': 'Getrennt: {reason}',
+  'pg.streamLost': 'Sitzung von AI Studio verloren',
+  'pg.streamTimeLimit': 'Zeitlimit der Sitzung erreicht',
+  'pg.streamClosed': 'von AI Studio beendet',
+  'pg.streamOffline': 'Dienst nicht mehr erreichbar',
+  'pg.streamRestart': 'Mit Mikrofon, Kamera oder Nachricht neu starten',
+  'pg.streamRestartMic': 'Mikrofon einschalten, um neu zu starten',
   'pg.disconnect': 'Trennen',
   'pg.microphone': 'Mikrofon',
   'pg.stopTabForMic': 'Beenden Sie die Tab-Audiofreigabe, um das Mikrofon zu verwenden',
   'pg.startCamera': 'Kamerafreigabe starten',
+  'pg.switchCamera': 'Kamera wechseln',
   'pg.stopCamera': 'Kamerafreigabe beenden',
   'pg.microphoneOpenFailed':
     'Mikrofon konnte nicht geöffnet werden. Prüfen Sie die Berechtigungen im Browser und versuchen Sie es erneut.',
@@ -2425,6 +2440,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepPresets': 'Voreinstellung wählen',
   'settings.youtubeLinksHelp':
     'YouTube-Links im Text von Nutzernachrichten werden als Video an das Modell gesendet',
+  'settings.youtubeLinksProcessing': 'Videoverarbeitung',
+  'settings.youtubeLinksProcessingHelp':
+    '„Wie AI Studio“ liest Videos so, wie es das ausgewählte Modell in AI Studio standardmäßig tut. Bei „Agentisch“ wählt das Modell die für die Frage nötigen Abschnitte selbst aus; das braucht bei langen Videos weniger Token, die Antwort kann aber länger dauern',
+  'settings.youtubeLinksProcessingDefault': 'Wie AI Studio',
+  'settings.youtubeLinksProcessingAgentic': 'Agentisch (falls vom Modell unterstützt)',
   'settings.initTimeoutHelp': 'Maximale Dauer der WAA-Initialisierung pro Konto.',
   'settings.requestTimeoutHelp':
     'Längste Zeit ohne Daten vom Upstream, auch vom Beginn der Anfrage bis zu den ersten Daten. Anfragen, deren Antwort der Upstream noch sendet, haben keine Begrenzung der Gesamtdauer.',
@@ -2445,7 +2465,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': 'Wartezeit in Sekunden',
   'settings.firstEventHedgeUnit': 'Sekunden',
   'settings.firstEventHedgeAutoHint':
-    'Jedes Modell und jeder Kanal wartet sein p95 des ersten Tokens der letzten 24 h ab; unter 20 Anfragen keine Ersatzanfrage',
+    'Jedes Modell und jeder Kanal wartet sein p95 des ersten Tokens der letzten 24 h ab, bei weniger als 20 Anfragen das der letzten 20; unter insgesamt 20 Anfragen keine Ersatzanfrage',
   'settings.firstEventHedgeCustomHint':
     'Zum Vergleich: p95 des ersten Tokens von {model} in den letzten 24 h: {seconds} s',
   'settings.firstEventHedgeModels': 'Modelle mit Ersatzanfrage',
@@ -2534,7 +2554,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.daysAgo': 'vor {n} Tg.',
   'usage.requests': 'Anfragen',
   'usage.requestsHelp':
-    'Im Zeitraum abgeschlossene Anfragen an die öffentliche API; als erfolgreich zählen auch Toolaufrufe, erreichte Ausgabelimits und Abbrüche im Upstream',
+    'Im Zeitraum abgeschlossene Anfragen an die öffentliche API, ohne Anfragen, die nur Tokens zählen; als erfolgreich zählen auch Toolaufrufe, erreichte Ausgabelimits und Abbrüche im Upstream',
   'usage.succeeded': 'Erfolgreich',
   'usage.failed': 'Fehlgeschlagen',
   'usage.canceled': 'Abgebrochen',
@@ -2603,7 +2623,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': 'Anfrageverlauf',
   'usage.recordsCount': '{count} Einträge, neueste zuerst',
   'usage.recordsCountOne': '{count} Eintrag',
-  'usage.recordsSearch': 'Anfrage-ID oder Fehler suchen',
+  'usage.recordsSearch': 'E-Mail, Modell, Anfrage-ID oder Fehler',
   'usage.recordsAllStatus': 'Alle Statuscodes',
   'usage.export': 'Als CSV exportieren',
   'usage.columns': 'Spalten',

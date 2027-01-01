@@ -297,8 +297,10 @@ export const messages: Record<TranslationKey, string> = {
   'accounts.remoteSource': '계정 출처',
   'accounts.remoteAddress': '인스턴스 주소',
   'accounts.remoteAddressHelp':
-    '127.0.0.1은 이 페이지를 연 기기에서만 유효합니다. 다른 컴퓨터에서 명령을 실행할 때는 인스턴스의 HTTPS 주소를 입력하세요',
-  'accounts.remoteHttpsAddress': '이 기기 외의 주소는 HTTPS를 사용해야 합니다',
+    '127.0.0.1은 이 페이지를 연 기기에서만 유효합니다. 다른 컴퓨터에서는 인스턴스의 로컬 네트워크 또는 HTTPS 주소를 입력하세요',
+  'accounts.remoteHttpsAddress': '공인 주소는 HTTPS를 사용해야 합니다',
+  'accounts.remoteListen':
+    '서비스가 이 기기에서만 수신하므로 다른 컴퓨터에서 연결할 수 없습니다. 설정에서 수신 주소를 {address}(으)로 바꾼 뒤 앱을 다시 시작하세요',
   'accounts.remoteSystem': '명령을 실행할 컴퓨터',
   'accounts.remoteWindows': 'Windows',
   'accounts.remoteUnix': 'macOS / Linux',
@@ -371,6 +373,7 @@ export const messages: Record<TranslationKey, string> = {
   'logs.waiting': '로그를 기다리는 중…',
   'logs.search': '로그 검색',
   'logs.running': '처리 중',
+  'logs.countTokens': '토큰 계산',
   'logs.tools': '도구 호출',
   'logs.toolsShort': '도구 호출',
   'logs.loadOlder': '이전 로그 불러오기({count})',
@@ -511,6 +514,7 @@ export const messages: Record<TranslationKey, string> = {
   'logs.field.cause': '실패 유형',
   'logs.field.trigger': '원인',
   'logs.trigger.idle_reclaim': '유휴 인스턴스 회수',
+  'logs.trigger.account_unusable': '계정 사용 불가',
   'logs.trigger.scale_up': '온디맨드 확장',
   'logs.trigger.replace': '온디맨드 교체',
   'logs.switches': '계정 전환',
@@ -722,7 +726,10 @@ export const messages: Record<TranslationKey, string> = {
   'models.channels': '채널',
   'models.accounts': '사용 계정',
   'models.accountsHelp':
-    '자동 선택 시 이 계정만 사용합니다. 선택하지 않으면 모든 계정을 사용합니다',
+    '자동 선택 시 이 계정만 사용합니다. 선택하지 않으면 이 모델을 호출할 수 있는 모든 계정을 사용합니다',
+  'models.accountPlan': '{plan} 필요',
+  'models.accountPlanHelp':
+    '이 계정의 구독으로는 이 모델을 호출할 수 없어 계정 선택에서 제외됩니다',
   'models.accountsSaved': '계정을 저장했고 바로 적용됩니다',
   'models.channelAll': '모든 채널',
   'models.channelSaved': '채널을 저장했고 바로 적용됩니다',
@@ -1151,10 +1158,18 @@ export const messages: Record<TranslationKey, string> = {
   'pg.streamConnecting': '서버에 연결하는 중...',
   'pg.streamLive': '스트림 진행 중',
   'pg.streamStart': '새 스트림 시작',
+  'pg.streamDropped': '연결 끊김: {reason}',
+  'pg.streamLost': 'AI Studio에서 세션 유실',
+  'pg.streamTimeLimit': '세션 시간 한도 도달',
+  'pg.streamClosed': 'AI Studio에서 세션 종료',
+  'pg.streamOffline': '서비스 연결 끊김',
+  'pg.streamRestart': '마이크, 카메라 또는 메시지로 다시 시작하세요',
+  'pg.streamRestartMic': '마이크를 켜면 다시 시작할 수 있습니다',
   'pg.disconnect': '연결 해제',
   'pg.microphone': '마이크',
   'pg.stopTabForMic': '마이크를 사용하려면 탭 오디오 공유를 중지하세요',
   'pg.startCamera': '카메라 공유 시작',
+  'pg.switchCamera': '카메라 전환',
   'pg.stopCamera': '카메라 공유 중지',
   'pg.microphoneOpenFailed':
     '마이크를 열지 못했습니다. 브라우저 권한을 확인한 뒤 다시 시도해 주세요.',
@@ -2355,6 +2370,11 @@ export const messages: Record<TranslationKey, string> = {
   'settings.outputContinuationStepOfficial': '32768(AI Studio와 동일)',
   'settings.outputContinuationStepPresets': '미리 설정된 값 선택',
   'settings.youtubeLinksHelp': '사용자 메시지 본문의 YouTube 링크를 동영상으로 모델에 전송',
+  'settings.youtubeLinksProcessing': '동영상 처리 방식',
+  'settings.youtubeLinksProcessingHelp':
+    '"AI Studio와 동일"은 선택한 모델이 AI Studio에서 기본으로 쓰는 방식으로 동영상을 읽습니다. "에이전트형"은 모델이 질문에 필요한 구간을 골라 보므로 긴 동영상에서 토큰을 적게 쓰지만 답변이 느려질 수 있습니다',
+  'settings.youtubeLinksProcessingDefault': 'AI Studio와 동일',
+  'settings.youtubeLinksProcessingAgentic': '에이전트형(모델이 지원하는 경우)',
   'settings.initTimeoutHelp': '계정별 WAA 초기화에 허용하는 최대 시간입니다.',
   'settings.requestTimeoutHelp':
     '업스트림에서 데이터가 연속으로 오지 않는 최대 시간입니다. 요청 시작부터 첫 데이터까지도 포함됩니다. 업스트림이 계속 출력 중인 요청에는 전체 시간 제한이 없습니다.',
@@ -2375,7 +2395,7 @@ export const messages: Record<TranslationKey, string> = {
   'settings.firstEventHedgeSeconds': '대기 시간(초)',
   'settings.firstEventHedgeUnit': '초',
   'settings.firstEventHedgeAutoHint':
-    '모델과 채널마다 최근 24시간 첫 토큰 p95만큼 기다리며, 요청이 20건 미만이면 보내지 않습니다',
+    '모델과 채널마다 최근 24시간 첫 토큰 p95만큼 기다리며, 20건 미만이면 최근 20건으로 계산하고 전체가 20건 미만이면 보내지 않습니다',
   'settings.firstEventHedgeCustomHint': '참고: {model}의 최근 24시간 첫 토큰 p95는 {seconds}초',
   'settings.firstEventHedgeModels': '예비 요청을 보낼 모델',
   'settings.firstEventHedgeModelsHelp':
@@ -2460,7 +2480,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.daysAgo': '{n}일 전',
   'usage.requests': '요청 수',
   'usage.requestsHelp':
-    '기간 안에 완료된 공개 API 요청입니다. 성공에는 도구 호출, 출력 한도 도달, 업스트림 중단이 포함됩니다',
+    '기간 안에 완료된 공개 API 요청이며 토큰 수만 계산하는 요청은 제외됩니다. 성공에는 도구 호출, 출력 한도 도달, 업스트림 중단이 포함됩니다',
   'usage.succeeded': '성공',
   'usage.failed': '실패',
   'usage.canceled': '취소됨',
@@ -2525,7 +2545,7 @@ export const messages: Record<TranslationKey, string> = {
   'usage.records': '요청 기록',
   'usage.recordsCount': '총 {count}건, 최신순',
   'usage.recordsCountOne': '총 {count}건, 최신순',
-  'usage.recordsSearch': '요청 ID 또는 오류 검색',
+  'usage.recordsSearch': '이메일, 모델, 요청 ID 또는 오류 검색',
   'usage.recordsAllStatus': '모든 상태 코드',
   'usage.export': 'CSV 내보내기',
   'usage.columns': '표시할 열',

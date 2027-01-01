@@ -207,6 +207,8 @@ type Part struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// MediaResolution 是该媒体的输入分辨率，取 Gemini API 枚举名
 	MediaResolution string `json:"media_resolution,omitempty"`
+	// autoYouTubeAgentic 标记 YOUTUBE_LINKS_PROCESSING=agentic 时由 YouTube 链接转换出的视频附件，模型支持 Agentic 视频时使用 AGENTIC 处理
+	autoYouTubeAgentic bool
 }
 
 // SpeechMetadata 表示语音文本分段的说话人与风格
@@ -521,7 +523,9 @@ type GenerateRequest struct {
 
 // TokenCountRequest 表示计数请求
 type TokenCountRequest struct {
-	Model    string    `json:"model"`
+	Model string `json:"model"`
+	// Members 是模型组中可以计数的成员，按优先级排列，非空时以所选账户支持的成员代替 Model
+	Members  []string  `json:"-"`
 	System   []string  `json:"system,omitempty"`
 	Contents []Content `json:"contents"`
 	Tools    Tools     `json:"tools,omitempty"`
